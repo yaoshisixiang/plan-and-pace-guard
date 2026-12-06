@@ -1,6 +1,6 @@
 {
   "name": "plan-and-pace-guard",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "通过起手规划闸门与运行期碎步/返工实时纠偏，治理手比脑快与低效串行试错。",
   "type": "module",
   "license": "MIT",
