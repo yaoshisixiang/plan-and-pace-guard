@@ -1,0 +1,130 @@
+/**
+ * 运行期纠偏：碎步读、写-跑-修返工、同文件高频修改、命令连败。
+ * 纯函数，输入 {state, exec, result, config, toolsets, envNoiseRe}，
+ * 输出 undefined 或 makeNotice 所需的 {summary, body} 描述。
+ *
+ * 状态变更在本函数内完成（与原实现一致：先改状态，再产出提醒）。
+ */
+
+import {
+  PLAN_TOOL,
+  parseArgs,
+  extractTargetPaths,
+  isCodeFile,
+  basenameOf,
+  extractText,
+  isCommandFailed,
+  DEFAULT_ENV_NOISE_RE,
+} from './classify.js'
+
+/**
+ * @returns {{summary: string, body: string} | undefined}
+ */
+export function detectDrift({ state, exec, result, config, toolsets, envNoiseRe }) {
+  if (!state) return undefined
+  if (!exec || typeof exec.name !== 'string') return undefined
+  if (exec.name === PLAN_TOOL) return undefined
+
+  const microWindow = config?.microReadWindow ?? 2500
+  const microTimes = config?.microReadTimes ?? 3
+  const softWriteLimit = config?.maxScriptWrites ?? 4
+  const cmdFailTimes = config?.cmdFailureTimes ?? 2
+  const cooldown = config?.cooldownSteps ?? 3
+  const noiseRe = envNoiseRe ?? DEFAULT_ENV_NOISE_RE
+
+  const toolName = exec.name
+  const args = parseArgs(exec.arguments)
+  const text = extractText(result)
+
+  state.stepCounter += 1
+  let found
+
+  if (toolsets.readonly.has(toolName)) {
+    const targets = extractTargetPaths(args, toolName)
+    const target = targets[0] || ''
+    if (target && text.length < microWindow) {
+      if (target === state.lastReadFile) {
+        state.consecutiveMicroReads += 1
+      } else {
+        state.lastReadFile = target
+        state.consecutiveMicroReads = 1
+      }
+    } else {
+      state.lastReadFile = ''
+      state.consecutiveMicroReads = 0
+    }
+
+    if (state.consecutiveMicroReads >= microTimes && state.stepCounter >= state.cooldownUntilStep) {
+      state.cooldownUntilStep = state.stepCounter + cooldown
+      found = {
+        summary: '检测到连续小口碎步读取同一文件',
+        body: `[节奏纠偏] 你已连续 ${state.consecutiveMicroReads} 次小口读取 ${basenameOf(target)}（每次 <${microWindow} 字符）。请改用单次更大范围读取或并发一次读齐所需信息。`,
+      }
+    }
+  } else {
+    state.lastReadFile = ''
+    state.consecutiveMicroReads = 0
+  }
+
+  if (toolsets.mutate.has(toolName)) {
+    // 被 guard 拒绝或执行失败的写入不计入成功修改统计
+    if (result?.isError !== true) {
+      const codeTargets = extractTargetPaths(args, toolName).filter(isCodeFile)
+      for (const target of codeTargets) {
+        state.codeFilesTouched.add(target)
+        const count = (state.codeWriteCounts.get(target) || 0) + 1
+        state.codeWriteCounts.set(target, count)
+
+        if (state.wrfPhase === 'failed') {
+          state.wrfPhase = 'idle'
+          if (!found && state.stepCounter >= state.cooldownUntilStep) {
+            state.cooldownUntilStep = state.stepCounter + cooldown
+            found = {
+              summary: '检测到写-跑-修返工循环',
+              body: `[节奏纠偏] 检测到写-跑-修返工循环：刚刚经历“写代码 → 命令非零失败 → 继续改写 ${basenameOf(target)}”。请先完整读懂报错根因与相关上下文，再一次性改到位，避免边试边修。`,
+            }
+          }
+        } else {
+          state.wrfPhase = 'wrote'
+        }
+
+        if (!found && count >= softWriteLimit && !state.codeWriteWarnedFiles.has(target)
+          && state.stepCounter >= state.cooldownUntilStep) {
+          state.codeWriteWarnedFiles.add(target)
+          state.cooldownUntilStep = state.stepCounter + cooldown
+          found = {
+            summary: '同一代码文件连续高频修改',
+            body: `[节奏纠偏] ${basenameOf(target)} 本阶段已连续修改 ${count} 次。请先跑验证或梳理全部边界后再改，继续盲改将在下次触发硬拦截。`,
+          }
+        }
+      }
+    }
+  } else if (toolsets.shell.has(toolName)) {
+    const failed = isCommandFailed(result, text)
+    const isEnvNoise = noiseRe.test(text)
+    if (failed && !isEnvNoise) {
+      state.consecutiveCmdFailures += 1
+      if (state.wrfPhase === 'wrote') {
+        state.wrfPhase = 'failed'
+      }
+      if (!found && state.consecutiveCmdFailures >= cmdFailTimes && state.stepCounter >= state.cooldownUntilStep) {
+        state.cooldownUntilStep = state.stepCounter + cooldown
+        found = {
+          summary: '连续命令执行失败',
+          body: `[节奏纠偏] 命令已连续 ${state.consecutiveCmdFailures} 次非零失败。请先暂停执行并定位根本原因，勿继续盲目重试。`,
+        }
+      }
+    } else {
+      state.consecutiveCmdFailures = 0
+      if (!failed) {
+        state.wrfPhase = 'idle'
+        state.codeWriteCounts.clear()
+        state.codeWriteWarnedFiles.clear()
+      } else if (state.wrfPhase === 'wrote') {
+        state.wrfPhase = 'idle'
+      }
+    }
+  }
+
+  return found
+}

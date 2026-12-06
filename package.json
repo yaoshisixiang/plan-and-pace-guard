@@ -1,0 +1,62 @@
+{
+  "name": "plan-and-pace-guard",
+  "version": "1.0.0",
+  "description": "通过起手规划闸门与运行期碎步/返工实时纠偏，治理手比脑快与低效串行试错。",
+  "type": "module",
+  "license": "MIT",
+  "author": "yaoshisixiang",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yaoshisixiang/plan-and-pace-guard.git"
+  },
+  "homepage": "https://github.com/yaoshisixiang/plan-and-pace-guard#readme",
+  "bugs": {
+    "url": "https://github.com/yaoshisixiang/plan-and-pace-guard/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "agent",
+    "guard",
+    "workflow",
+    "planning",
+    "pace"
+  ],
+  "icon": "assets/icon.svg",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./icon": "./assets/icon.svg"
+  },
+  "files": [
+    "index.js",
+    "core/",
+    "host/",
+    "schema/",
+    "cordis.patch.yml",
+    "assets/icon.svg",
+    "templates/",
+    "test/canary.mjs",
+    "selftest.mjs",
+    "loadertest.mjs",
+    "README.md",
+    "README.zh.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node selftest.mjs",
+    "test:loader": "node loadertest.mjs",
+    "test:canary": "node --abort-on-uncaught-exception test/canary.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.2-rc.5 <0.3.0",
+    "node": ">=20.3.0"
+  }
+}

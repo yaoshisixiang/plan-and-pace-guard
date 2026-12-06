@@ -1,0 +1,4 @@
+node_modules/
+test/canary-report.json
+*.tgz
+.DS_Store
