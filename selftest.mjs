@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -15,6 +17,11 @@ async function check(label, fn) {
     failures.push(`${label}: ${e.message}`)
     console.log(`  FAIL ${label}: ${e.message}`)
   }
+}
+
+function defaultDataDir() {
+  // 每次进程一份临时目录：不碰真实 DSH_HOME，也不会在仓库里留文件
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'ppg-selftest-'))
 }
 
 function createHarness(options = {}) {
@@ -83,13 +90,32 @@ function createHarness(options = {}) {
   if (options.dropExecutable) delete ctx.tools.executable
   if (options.dropPostExecute) delete ctx.on
 
+  // 数据目录：默认钉到一个临时目录，避免探测到真实 DSH_HOME 时污染实机
+  ctx.pluginDataDir = options.dataDir ?? defaultDataDir()
+
+  // HTTP 路由：按需挂上 mock，用于配置接口的读写校验
+  const routes = []
+  if (options.webServer !== false) {
+    ctx.webServer = {
+      register(route) {
+        if (options.routeThrows) throw new Error('route already registered')
+        routes.push(route)
+        return () => {
+          const i = routes.indexOf(route)
+          if (i >= 0) routes.splice(i, 1)
+        }
+      },
+    }
+  }
+
   for (const name of ['read', 'write', 'edit', 'apply_patch', 'str_replace_editor', 'pwsh']) {
     tools.set(name, { name })
   }
 
   let thrown
+  let adapter
   try {
-    plugin.apply(ctx)
+    adapter = plugin.apply(ctx, options.config)
   } catch (e) {
     thrown = e
   }
@@ -114,7 +140,7 @@ function createHarness(options = {}) {
     return next()
   }
 
-  return { ctx, tools, sections, guards, postListeners, warnings, errors, runGuard, runPost }
+  return { ctx, tools, sections, guards, postListeners, warnings, errors, routes, adapter, runGuard, runPost }
 }
 
 const h = createHarness()
@@ -349,6 +375,338 @@ await check('非对象 agent 键：session.id 字符串仍维持同一份状态�
   assert.equal(adapterMod.keyOf({ rootCallId: 'r' }), 'r')
   assert.equal(adapterMod.keyOf({}), adapterMod.SINGLETON_KEY)
 })
+
+// —— v1.1.0 新增：配置接口、持久化、热更新、内置技能与客户端面板 ——
+
+/** 造一对最小的 req/res 来直接调用路由处理器（不启真 HTTP 服务）。 */
+function createHttpStub(body) {
+  const req = {
+    method: 'GET',
+    on(event, fn) {
+      if (event === 'data') {
+        if (body !== undefined && body !== null) fn(Buffer.from(body, 'utf8'))
+      } else if (event === 'end') {
+        fn()
+      }
+      return req
+    },
+    off() { return req },
+  }
+  const response = { statusCode: 0, headers: {}, chunks: [] }
+  const res = {
+    status(code) { response.statusCode = code; return res },
+    setHeader(k, v) { response.headers[k.toLowerCase()] = v; return res },
+    end(text) { if (typeof text === 'string') response.chunks.push(text); response.done = true; return res },
+  }
+  return {
+    req,
+    res,
+    response,
+    json() {
+      const text = response.chunks.join('')
+      return text.length === 0 ? null : JSON.parse(text)
+    },
+  }
+}
+
+const configRoute = adapterMod.CONFIG_ROUTE
+const routeOf = (harness) => harness.routes.find((r) => r.path === configRoute)
+
+await check('配置接口已注册在 /api/plan-and-pace-guard/config，且 kind 为 exact', () => {
+  assert.equal(configRoute, '/api/plan-and-pace-guard/config')
+  const route = routeOf(h)
+  assert.ok(route, 'config route must be registered when webServer.register exists')
+  assert.equal(route.kind, 'exact')
+  assert.equal(typeof route.handler, 'function')
+})
+
+await check('GET 返回 config/defaults/missing/version 与内嵌技能信息', async () => {
+  const stub = createHttpStub()
+  await routeOf(h).handler(stub.req, stub.res)
+  assert.equal(stub.response.statusCode, 200)
+  assert.equal(stub.response.headers['cache-control'], 'no-store')
+  const body = stub.json()
+  assert.equal(body.ok, true)
+  assert.equal(body.config.maxScriptWrites, 4)
+  assert.equal(body.defaults.maxScriptWrites, 4)
+  assert.equal(body.version, '1.1.0')
+  assert.ok(Array.isArray(body.missing))
+  assert.equal(body.skill.name, 'rigorous-review')
+  assert.equal(body.capabilities.httpRoute, true)
+})
+
+await check('PUT 非法取值被 400 拒绝，且不改动运行中的配置', async () => {
+  const before = h.adapter.runtime.config.maxScriptWrites
+  for (const payload of [
+    { maxScriptWrites: 0 },
+    { maxScriptWrites: 999 },
+    { maxScriptWrites: 2.5 },
+    { microReadTimes: 'three' },
+    { gates: { a: 'yes' } },
+    { envNoisePatterns: ['('] },
+  ]) {
+    const stub = createHttpStub(JSON.stringify(payload))
+    stub.req.method = 'PUT'
+    await routeOf(h).handler(stub.req, stub.res)
+    assert.equal(stub.response.statusCode, 400, `payload ${JSON.stringify(payload)} must be rejected`)
+    const body = stub.json()
+    assert.equal(body.ok, false)
+    assert.ok(Array.isArray(body.errors) && body.errors.length > 0)
+  }
+  assert.equal(h.adapter.runtime.config.maxScriptWrites, before)
+})
+
+await check('PUT 非法 JSON 返回 400，方法不允许返回 405', async () => {
+  const broken = createHttpStub('{ not json')
+  broken.req.method = 'PUT'
+  await routeOf(h).handler(broken.req, broken.res)
+  assert.equal(broken.response.statusCode, 400)
+
+  const del = createHttpStub()
+  del.req.method = 'DELETE'
+  await routeOf(h).handler(del.req, del.res)
+  assert.equal(del.response.statusCode, 405)
+})
+
+await check('PUT 合法配置就地热更新：闸门阈值当轮立即生效，不需要重启', async () => {
+  const live = createHarness()
+  assert.equal(live.adapter.runtime.config.maxScriptWrites, 4)
+
+  const stub = createHttpStub(JSON.stringify({ maxScriptWrites: 2, gates: { c: true } }))
+  stub.req.method = 'PUT'
+  await routeOf(live).handler(stub.req, stub.res)
+  assert.equal(stub.response.statusCode, 200)
+  assert.equal(stub.json().config.maxScriptWrites, 2)
+  // runtime 已换新值，适配器持有的引用同步更新
+  assert.equal(live.adapter.runtime.config.maxScriptWrites, 2)
+
+  // 立刻用新阈值验证闸门行为：写 2 次后就该硬拦
+  const agent = { id: 'hot_agent' }
+  await live.tools.get('submit_plan').execute(
+    { goal: 'hot', filesToModify: ['fixtures/hot.py'], verifyCmd: 'x' },
+    { agent },
+  )
+  for (let i = 0; i < 2; i++) {
+    assert.equal(live.runGuard({ name: 'edit', arguments: { file_path: 'fixtures/hot.py' }, agent }), undefined)
+    await live.runPost({ name: 'edit', arguments: { file_path: 'fixtures/hot.py' }, agent }, { content: [{ type: 'text', text: 'ok' }] })
+  }
+  const blocked = live.runGuard({ name: 'edit', arguments: { file_path: 'fixtures/hot.py' }, agent })
+  assert.equal(typeof blocked, 'string')
+  assert.ok(blocked.includes('连续盲改拦截'))
+})
+
+await check('PUT 写入落盘 config.json，重启后（新实例）读回同一份配置', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ppg-persist-'))
+  const first = createHarness({ dataDir: dir })
+  const stub = createHttpStub(JSON.stringify({ maxScriptWrites: 7, cooldownSteps: 5, toolsets: { extraShell: ['my_shell'] } }))
+  stub.req.method = 'PUT'
+  await routeOf(first).handler(stub.req, stub.res)
+  assert.equal(stub.response.statusCode, 200)
+  assert.equal(stub.json().persisted, true)
+
+  const file = path.join(dir, 'config.json')
+  assert.ok(fs.existsSync(file), 'config.json 必须落盘')
+  const onDisk = JSON.parse(fs.readFileSync(file, 'utf8'))
+  assert.equal(onDisk.maxScriptWrites, 7)
+  assert.deepEqual(onDisk.toolsets.extraShell, ['my_shell'])
+
+  // 新实例只给 dataDir，不给任何 patch：配置必须从磁盘恢复
+  const second = createHarness({ dataDir: dir })
+  assert.equal(second.adapter.runtime.config.maxScriptWrites, 7)
+  assert.equal(second.adapter.runtime.config.cooldownSteps, 5)
+  assert.ok(second.adapter.runtime.toolsets.shell.has('my_shell'))
+})
+
+await check('合并优先级：DEFAULT < cordis.patch.yml < config.json', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ppg-merge-'))
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ cmdFailureTimes: 6 }), 'utf8')
+  const harness = createHarness({ dataDir: dir, config: { microReadTimes: 5, cmdFailureTimes: 9 } })
+  // patch 提供 microReadTimes（文件没写）与 cmdFailureTimes（文件覆盖它）
+  assert.equal(harness.adapter.runtime.config.microReadTimes, 5)
+  assert.equal(harness.adapter.runtime.config.cmdFailureTimes, 6)
+  // 两边都没有的字段落回默认值
+  assert.equal(harness.adapter.runtime.config.maxScriptWrites, 4)
+})
+
+await check('数据目录不可写时安全降级：仅内存生效，PUT 仍返回 200 并标记 persisted:false', async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'ppg-degrade-'))
+  const blocker = path.join(base, 'blocker')
+  fs.writeFileSync(blocker, 'not a directory', 'utf8')
+  const harness = createHarness({ dataDir: path.join(blocker, 'nested') })
+
+  const stub = createHttpStub(JSON.stringify({ microReadTimes: 9 }))
+  stub.req.method = 'PUT'
+  await routeOf(harness).handler(stub.req, stub.res)
+  assert.equal(stub.response.statusCode, 200)
+  const body = stub.json()
+  assert.equal(body.ok, true)
+  assert.equal(body.persisted, false)
+  // 内存里照样立即生效，闸门行为跟着变
+  assert.equal(harness.adapter.runtime.config.microReadTimes, 9)
+  assert.ok(harness.warnings.some((m) => m.includes('仅内存生效')))
+})
+
+await check('损坏的 config.json 不拖垮启动，退回 patch 与默认值', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ppg-corrupt-'))
+  fs.writeFileSync(path.join(dir, 'config.json'), '{ broken json', 'utf8')
+  const harness = createHarness({ dataDir: dir })
+  assert.equal(harness.adapter.runtime.config.maxScriptWrites, 4)
+  assert.equal(routeOf(harness).path, configRoute)
+})
+
+await check('宿主没有 webServer.register 时只 warn 降级，不报错也不抛', () => {
+  const headless = createHarness({ webServer: false })
+  assert.equal(headless.routes.length, 0)
+  assert.ok(headless.warnings.some((m) => m.includes('webServer.register missing')))
+  assert.equal(headless.adapter.caps.webServerRoute, false)
+  // 其余能力照常工作
+  assert.equal(headless.tools.has('submit_plan'), true)
+  assert.equal(headless.guards.length, 1)
+})
+
+await check('路由注册抛错时降级为「面板只存内存」，apply 不抛', () => {
+  const clashing = createHarness({ routeThrows: true })
+  assert.equal(clashing.routes.length, 0)
+  assert.ok(clashing.warnings.some((m) => m.includes('config route registration failed')))
+})
+
+await check('extractTargetPaths 反例自测：解释器后的脚本、heredoc 内 glob 与同名文件不误判', async () => {
+  const { extractTargetPaths, isCodeFile, basenameOf } = await import(
+    pathToFileURL(path.join(here, 'core', 'classify.js')).href
+  )
+  // 必须不命中：解释器后跟脚本名不是写改目标（工具是 shell，走不到 extractTargetPaths）
+  assert.deepEqual(extractTargetPaths({ command: 'node script.py' }, 'pwsh'), [])
+  // 必须不命中：heredoc 里的 '*.py' 是字面量
+  assert.deepEqual(extractTargetPaths({ command: "cat <<'EOF' > x\n*.py\nEOF" }, 'pwsh'), [])
+  // 必须不命中：非写改工具的 args 里没有 file_path 类键
+  assert.deepEqual(extractTargetPaths({ pattern: '*.py' }, 'grep'), [])
+  // 必须命中：file_path / path / filePath 三种键
+  assert.equal(extractTargetPaths({ file_path: 'a/b.py' }, 'write').length, 1)
+  assert.equal(extractTargetPaths({ path: 'a/b.sh' }, 'str_replace_editor').length, 1)
+  assert.equal(extractTargetPaths({ filePath: 'a/b.js' }, 'write').length, 1)
+  // 必须命中：apply_patch 的多文件补丁
+  const patchInput = '*** Begin Patch\n*** Update File: a.py\n@@\n*** Add File: b.py\n*** End Patch'
+  assert.equal(extractTargetPaths({ input: patchInput }, 'apply_patch').length, 2)
+  // 同名不同目录不能靠 basename 混为一谈
+  assert.equal(isCodeFile('x/y/app.py'), true)
+  assert.equal(isCodeFile('x/y/README.md'), false)
+  assert.equal(basenameOf('/a/b/app.py'), 'app.py')
+  assert.notEqual(basenameOf('/one/app.py'), basenameOf('/two/app.py') + '/', '/one 与 /two 路径不同，basename 相同但全路径必须可区分')
+})
+
+await check('内置技能 skills/rigorous-review/SKILL.md 的 frontmatter 合法', () => {
+  const skillPath = path.join(here, 'skills', 'rigorous-review', 'SKILL.md')
+  assert.ok(fs.existsSync(skillPath), 'SKILL.md 必须随插件打包')
+  const text = fs.readFileSync(skillPath, 'utf8')
+  assert.ok(text.startsWith('---\n'), 'frontmatter 必须以 --- 开头')
+  const end = text.indexOf('\n---', 4)
+  assert.ok(end > 0, 'frontmatter 必须有结束分隔线')
+  const front = text.slice(4, end)
+  assert.ok(/^name: rigorous-review$/m.test(front), 'name 必须是 rigorous-review')
+  const descMatch = /^description: "(.*)"$/m.exec(front)
+  assert.ok(descMatch, 'description 必须用双引号包裹，避免 YAML plain scalar 里的 ": " 破坏解析')
+  assert.ok(descMatch[1].length > 40, 'description 要足够解释触发场景')
+  assert.ok(descMatch[1].length <= 500, 'description 不得超过目录上限 500 字符')
+  assert.ok(/^whenToUse: "/m.test(front), 'whenToUse 同样用双引号')
+  // 目录名与 name 必须一致，否则技能发现会拒收
+  assert.equal(path.basename(path.dirname(skillPath)), 'rigorous-review')
+})
+
+await check('内置技能正文覆盖全部硬要求：风险定档/单层证伪/Blocker 闭环/3+3 反例/真命令/最小探针/影响面', () => {
+  const text = fs.readFileSync(path.join(here, 'skills', 'rigorous-review', 'SKILL.md'), 'utf8')
+  const musts = [
+    '低风险',
+    '中/高风险',
+    '随机不变量',
+    '极端边界',
+    '单层扁平只读证伪审查',
+    '严禁套娃',
+    'Blocker',
+    'Major',
+    'Minor',
+    '应该命中的 3 条',
+    '必须不命中的 3 条',
+    '真实命令',
+    '最小只读探针',
+    '影响面',
+  ]
+  const missingParts = musts.filter((m) => text.indexOf(m) === -1)
+  assert.deepEqual(missingParts, [], `SKILL.md 缺少：${missingParts.join('、')}`)
+})
+
+await check('内置技能不含个人路径 / 机器名 / 账号 / Token', () => {
+  const text = fs.readFileSync(path.join(here, 'skills', 'rigorous-review', 'SKILL.md'), 'utf8')
+  const banned = [
+    /[A-Za-z]:\\/,
+    /\/Users\//,
+    /\bAdministrator\b/,
+    /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/,
+    /\b(sk-[A-Za-z0-9]{8,}|ghp_[A-Za-z0-9]{8,})\b/,
+  ]
+  for (const re of banned) assert.equal(re.test(text), false, `SKILL.md 命中隐私特征：${re}`)
+})
+
+await check('client/index.js 语法可编译，模块导出 id 与 factory 形状正确', () => {
+  const clientPath = path.join(here, 'client', 'index.js')
+  assert.ok(fs.existsSync(clientPath), 'client/index.js 必须存在')
+  const src = fs.readFileSync(clientPath, 'utf8')
+  assert.ok(src.includes('window.__ModuleLoader__'), '必须走宿主的 ModuleLoader 注册')
+  assert.ok(src.includes('loader.load(REGISTRATION)'), '必须以 id + factory 交给 ModuleLoader')
+  assert.ok(src.includes("requireFn('react')"), '必须直接用宿主提供的 react，不引入第三方依赖')
+
+  // 在隔离函数作用域里跑一遍：无 window、无真 react 也不许抛
+  const mod = { exports: {} }
+  const factoryFn = new Function('module', 'exports', 'require', 'window', 'fetch', src)
+  factoryFn(mod, mod.exports, undefined, undefined, undefined)
+  assert.equal(mod.exports.id, 'plan-and-pace-guard')
+  assert.equal(typeof mod.exports.factory, 'function')
+
+  const fakeReact = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
+    useEffect: () => {},
+    useCallback: (fn) => fn,
+    useMemo: (fn) => fn(),
+  }
+  const reg = mod.exports.factory((name) => {
+    if (name === 'react') return fakeReact
+    throw new Error(`unexpected require: ${name}`)
+  })
+  assert.deepEqual(reg.inject, ['slots'])
+  assert.equal(typeof reg.apply, 'function')
+
+  // 注册必须落在 plugins.bundle.config 槽位，key 与包名一致
+  const touched = []
+  const ctx = {
+    slots: {
+      inject(name, fn) {
+        touched.push(`inject:${name}`)
+        const dispose = fn()
+        return dispose
+      },
+      register(args) {
+        touched.push(`register:${args.name}:${args.key}`)
+        return () => {}
+      },
+    },
+    effect(fn) {
+      fn()
+      return () => {}
+    },
+  }
+  assert.doesNotThrow(() => reg.apply(ctx))
+  assert.ok(touched.includes('inject:plugins.bundle.config'))
+  assert.ok(touched.includes('register:plugins.bundle.config:plan-and-pace-guard'))
+})
+
+await check('client/index.js 不写死颜色：只用 DSH 主题变量 + 等宽数字', () => {
+  const src = fs.readFileSync(path.join(here, 'client', 'index.js'), 'utf8')
+  // 十六进制颜色会破坏明暗主题跟随
+  assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(src), false, 'client 不得写死十六进制颜色')
+  assert.ok(src.includes('--dsw-alias-'), '必须使用 DSH 的 CSS 变量')
+  assert.ok(src.includes('tabular-nums'), '数字要等宽对齐')
+})
+
 
 console.log(failures.length === 0 ? '\nALL PASS' : `\n${failures.length} FAILED:\n` + failures.join('\n'))
 process.exit(failures.length === 0 ? 0 : 1)

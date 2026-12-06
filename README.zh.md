@@ -8,6 +8,56 @@
 2. 注册 `submit_plan` 工具，外加三道同步闸门，只拦几种明确的坏动作。
 3. 监听 `tools/post-execute`，发现连续碎步读、写-跑-修循环、命令连败时注入一条纠偏提醒。
 
+1.1.0 起还附带两样开箱可用的东西：
+
+- **设置面板**：在 DSH 的插件详情页里开关每道闸门、调每个阈值、改工具集与噪音正则，点保存即生效，不用重启。
+- **`rigorous-review` 内置技能**：打包在 `skills/rigorous-review/SKILL.md`，装上插件就有分级查错与脱困流程，不用再手工往工作区 `AGENTS.md` 贴规则。
+
+## 设置面板
+
+路径：设置 → 插件 → plan-and-pace-guard。卡片注册在 `plugins.bundle.config` 槽位上，所以它出现在插件详情页，而不是另开一个侧栏入口。
+
+可改的东西全部即时生效：
+
+- 开关：`guidance`、`gates.a`、`gates.b`、`gates.c`。
+- 数值（每项都带范围校验）：`maxScriptWrites`、`microReadWindow`、`microReadTimes`、`cmdFailureTimes`、`cooldownSteps`、`sectionOrder`。
+- 列表（逗号或换行分隔）：`toolsets.extraMutate`、`toolsets.extraShell`、`toolsets.extraReadonly`、`envNoisePatterns`。
+
+保存走 `GET` / `PUT /api/plan-and-pace-guard/config`：
+
+- `GET` 返回 `{ config, defaults, missing, version }`。
+- `PUT` 用面板同一份 `validateConfigPatch` 校验，就地更新适配器的 `config`、`toolsets`、`envNoiseRe`，然后落盘。
+
+持久化写到 `<DSH_HOME>/plugin-data/plan-and-pace-guard/config.json`，原子替换。合并优先级：`DEFAULT_CONFIG` < `cordis.patch.yml` < `config.json` < 面板提交值。目录不存在或不可写时退回纯内存态，打一行日志，面板保存后也会直说「没能落盘」。无头宿主没有 `webServer` 时不注册路由，只 warn。
+
+面板零构建、零第三方 npm 依赖：`client/index.js` 是手写 `React.createElement`，外面套 `window.__ModuleLoader__.load({ id, factory })`，只用宿主的 `require('react')` 和 DSH 的 CSS 变量，因此明暗主题自动跟随。
+
+## 内置技能：rigorous-review
+
+`skills/rigorous-review/SKILL.md` 收录了原先要手抄进 `AGENTS.md` 的审查与脱困规则：
+
+- 风险定档：低风险只要跑一条真命令；多文件特性、状态机、并发、持久化走「执行层先查错 + 单层只读审查」。
+- 执行层先查错：随机不变量 Fuzz 与黑盒极端边界用例，先把隐藏竞态打穿，再让审查员看。
+- 单层扁平只读审查，严禁派生孙代理；每条 `Blocker`/`Major` 必须带可运行复现或 `路径:行号` 实证。
+- `Blocker` / `Major` / `Minor` 闭环，修复后只做一轮针对性复核。
+- 每条规则自带反例：应该命中的 3 条与必须不命中的 3 条。
+- 宣称修好之前要贴真实命令与输出；同一条错误两次修法仍失败时强制做最小只读探针。
+- 影响面声明与五级证据。
+
+技能全文不含个人路径、机器名或账号。旧的 `templates/AGENTS-review-template.md` 原样保留，习惯往工作区 `AGENTS.md` 贴规则的人可以继续用。
+
+技能发现依赖宿主在安装时收集 bundle 的 `skills/` 目录。若装完在技能列表里没看到，重载一次插件即可；文件本身就在宿主要扫描的那一层目录里。
+
+## 与邻居插件的差别
+
+| 插件 | 侧重 | 与本插件的关系 |
+|---|---|---|
+| `dsh-agent-loop-guard` | 拦住原地重复的同一条工具调用 | 只做循环检测；没有定盘闸门，也没有阈值面板 |
+| `dsh-plan-mode-plus` | 计划模式的界面与状态流转 | 做计划流程本身；本插件只要求「改代码前先定盘」 |
+| `dsh-better-debug` | 调试会话与检视工具 | 调试辅助；本插件是节奏闸门，不是调试器 |
+
+本插件除了 `submit_plan` 之外不新增任何计划、循环或调试工具，只做拦截与提醒。
+
 ## 到底拦什么
 
 | 闸门 | 触发条件 | 触发次数 |
@@ -74,8 +124,11 @@
 index.js            入口：只有 name / inject / apply
 host/adapter.js     唯一接触 ctx 的文件
 host/caps.js        只探测存在性与形状，不探测行为
+host/store.js       config.json 读写，原子替换
 core/               纯状态机，零 ctx 引用
 schema/             工具参数与输出契约
+client/index.js     零构建设置面板（宿主 react + CSS 变量）
+skills/             内置技能，安装时由宿主收集
 ```
 
 宿主升级打碎东西时，故障应当只需改 `host/adapter.js` 就能修好。`core/` 不 import 任何宿主模块。
@@ -85,7 +138,7 @@ adapter 里每一处注册都包在 `try/catch` 中。工具注册被拒、提�
 ## 测试
 
 ```bash
-# 单元行为，15 项，无需宿主
+# 单元行为，32 项，无需宿主
 node selftest.mjs
 
 # 用随装运行时的真 cordis Context + 兄弟插件 mock 服务
@@ -119,7 +172,15 @@ $env:ELECTRON_RUN_AS_NODE='1'
 
 日志里出现 `[plan-and-pace-guard] degraded capabilities: ...`，说明加载时缺这些宿主 API。插件用剩下的能力继续工作。若清单里是全部项，先确认 profile 真的提供了 `tools` 与 `systemPrompt`。
 
+出现 `webServer.register missing; settings panel falls back to in-memory only`，说明宿主没有 HTTP 路由服务，面板只能看不能改。闸门仍按 `cordis.patch.yml` 与默认值工作。
+
+出现 `config.json 解析失败，忽略`，说明磁盘上的配置文件不是合法 JSON。插件会丢弃它并用 yml 与默认值跑；删掉该文件，从面板保存一次即可重写。
+
+保存后提示「没能落盘」（响应里 `persisted: false`），说明数据目录建不出来或写不进去。新值已在内存生效，重启会回到文件里的旧值，先修目录权限。
+
 出现 `prompt section "plan-and-pace-guard" is already registered`，说明同一作用域里加载了第二份本插件，删掉一份。
+
+装完在技能列表里看不到 `rigorous-review`：重载一次插件，让宿主重新收集 bundle 的 `skills/` 目录；只在安装时扫描的宿主则重装一次 bundle。
 
 该拦的会话里闸门一次都没响：先看在你的宿主构建里有没有 `tools.guard`。没有时插件退到 `tools/pre-execute`；两者都没有则闸门关闭，并打一行 warning 说明。
 

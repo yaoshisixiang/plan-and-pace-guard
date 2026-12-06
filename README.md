@@ -8,6 +8,56 @@ It does three things:
 2. Registers a `submit_plan` tool plus three synchronous gates that block a handful of specific bad moves.
 3. Listens on `tools/post-execute` and injects a corrective notice when it sees repeated micro-reads, write-run-fix loops, or repeated command failures.
 
+Since 1.1.0 it also ships two things that need no extra setup:
+
+- A **settings panel** on the plugin's page in DSH. Toggle each gate, tune every threshold, edit tool sets and noise patterns, then hit save. Changes apply on the next tool call; no restart.
+- The **`rigorous-review` skill**, bundled in `skills/rigorous-review/SKILL.md`. Installing the plugin gives you the graded review and unstick workflow described below.
+
+## Settings panel
+
+Open Settings → Plugins → plan-and-pace-guard. The card is registered on the `plugins.bundle.config` slot, so it lives on the plugin's detail page rather than a new sidebar entry.
+
+What it edits, all of it live:
+
+- Gates: `guidance`, `gates.a`, `gates.b`, `gates.c`.
+- Numbers with per-field range checks: `maxScriptWrites`, `microReadWindow`, `microReadTimes`, `cmdFailureTimes`, `cooldownSteps`, `sectionOrder`.
+- Lists, comma or newline separated: `toolsets.extraMutate`, `toolsets.extraShell`, `toolsets.extraReadonly`, `envNoisePatterns`.
+
+Saving writes `GET`/`PUT /api/plan-and-pace-guard/config`:
+
+- `GET` returns `{ config, defaults, missing, version }`.
+- `PUT` validates through the same `validateConfigPatch` the panel uses, updates the adapter's live `config`, `toolsets` and `envNoiseRe` in place, then persists.
+
+Persistence goes to `<DSH_HOME>/plugin-data/plan-and-pace-guard/config.json`, written atomically. Merge order is `DEFAULT_CONFIG` < `cordis.patch.yml` < `config.json` < panel submission. If the directory is missing or unwritable, the plugin stays in memory-only mode, logs one line, and the panel says so after saving. On a headless host without `webServer`, the route is never registered and the plugin just warns.
+
+The panel needs no build step and no third-party npm package: `client/index.js` is plain `React.createElement` behind `window.__ModuleLoader__.load({ id, factory })`, using only the host's `require('react')` and DSH CSS variables, so it follows light and dark themes.
+
+## Built-in skill: rigorous-review
+
+`skills/rigorous-review/SKILL.md` carries the workspace review and unstick rules that used to be copied into `AGENTS.md` by hand. It covers:
+
+- Risk tiers: low-risk work needs only a real test command; multi-file, state machine, concurrency and persistence work goes through execution-level checking plus a single read-only review pass.
+- Execution-level checking first: randomized invariant fuzzing and black-box extreme-boundary cases, so hidden races surface before a reviewer looks.
+- One flat read-only review layer, never a second descendant reviewer; every `Blocker`/`Major` needs a runnable reproduction or a `path:line` citation.
+- `Blocker` / `Major` / `Minor` closure, with one targeted re-check after fixes.
+- Rules ship with their own counter-examples: three inputs that must match and three that must not.
+- Real-command evidence before claiming a fix, and the two-strikes unstick rule with a minimal read-only probe.
+- Blast-radius statements with five evidence levels.
+
+The skill carries no personal paths, hostnames or accounts. The older `templates/AGENTS-review-template.md` is still shipped unchanged for anyone who prefers to paste rules into a workspace `AGENTS.md`.
+
+Skill discovery depends on the host collecting a bundle's `skills/` directory at install time. If the skill does not show up under Skills right after installing, reload the plugin; the install path already places the file where the filesystem provider scans one directory deep.
+
+## How this differs from neighbours
+
+| Plugin | Focus | Overlap with this one |
+|---|---|---|
+| `dsh-agent-loop-guard` | Stops an agent from repeating the same tool call verbatim | loop detection only; no plan gate, no threshold tuning |
+| `dsh-plan-mode-plus` | Structured planning UI and plan-mode state | planning workflow; this one only requires a plan before code writes |
+| `dsh-better-debug` | Debug session tooling and inspection | debugging aids; this one is a pacing guard, not a debugger |
+
+This plugin blocks writes and injects notices; it does not add new tools for planning, looping or debugging beyond `submit_plan`.
+
 ## What it actually blocks
 
 | Gate | Fires when | Fires how often |
@@ -74,8 +124,11 @@ Tool classification is the most fragile part: the harness adds, renames and remo
 index.js            entry: name / inject / apply only
 host/adapter.js     the only file that touches ctx
 host/caps.js        existence-and-shape probes, never behaviour
+host/store.js       config.json read/write with atomic replace
 core/               pure state machine, zero ctx references
 schema/             tool parameter and output contracts
+client/index.js     zero-build settings panel (host react + CSS variables)
+skills/             bundled skills, collected by the host at install time
 ```
 
 If a harness update breaks something, the failure is meant to be fixable in `host/adapter.js` alone. `core/` has no host imports at all.
@@ -85,7 +138,7 @@ Every registration in the adapter is wrapped in `try/catch`. A rejected tool reg
 ## Tests
 
 ```bash
-# unit behaviour, 15 checks, no host required
+# unit behaviour, 32 checks, no host required
 node selftest.mjs
 
 # real cordis Context from the installed runtime, mock sibling services
@@ -119,7 +172,15 @@ Verified against runtime 0.2.2-rc.5. The `0.3.0` upper bound is deliberate: a mi
 
 `[plan-and-pace-guard] degraded capabilities: ...` in the log means those host APIs were missing at load time. The plugin keeps working with whatever remains. If the list includes everything, check that `tools` and `systemPrompt` are actually provided by the profile.
 
+`webServer.register missing; settings panel falls back to in-memory only` means the host has no HTTP route service, so the panel can only report state. Gates still work from `cordis.patch.yml` and defaults.
+
+`config.json 解析失败，忽略` means the persisted file is not valid JSON; the plugin drops it and runs on the yml layer plus defaults. Delete the file and save once from the panel to rewrite it.
+
+Saving reports `persisted: false` when the data directory could not be created or written. The new values are live in memory and revert on restart; fix the directory permission first.
+
 `prompt section "plan-and-pace-guard" is already registered` means another copy of the plugin is loaded in the same scope. Remove one.
+
+If the `rigorous-review` skill does not appear after install, reload the plugin so the host re-collects the bundle's `skills/` directory. On hosts that only scan on install, reinstall the bundle once.
 
 Gates never firing in a session where they should: check whether `tools.guard` exists in your harness build. On builds without it the plugin falls back to `tools/pre-execute`; without either, gates are disabled and one warning line says so.
 

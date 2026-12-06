@@ -9,8 +9,11 @@
  * 底线：任何单点失败都不许抛到 apply 之外。注册失败只降级。
  */
 
-import { probeCaps, createLogger } from './caps.js'
-import { resolveConfig } from '../core/config.js'
+import fs from 'node:fs'
+
+import { probeCaps, createLogger, readOptionalService } from './caps.js'
+import { mergeConfig, validateConfigPatch, DEFAULT_CONFIG } from '../core/config.js'
+import { loadConfigFile, saveConfigFile, PLUGIN_ID } from './store.js'
 import { createStateStore } from '../core/state.js'
 import {
   buildToolsets,
@@ -26,6 +29,25 @@ import { PLAN_OUTPUT_SCHEMA, renderPlanOutput } from '../schema/plan-output.js'
 
 /** 无任何归属键时的兜底状态桶。 */
 export const SINGLETON_KEY = 'singleton'
+
+/** 配置接口路径：GET 读，PUT 写。两法共用一个 exact 路由（重复注册会抛）。 */
+export const CONFIG_ROUTE = `/api/${PLUGIN_ID}/config`
+
+/** 随插件打包的内置技能，供设置面板显示状态。 */
+export const RIGOROUS_REVIEW_SKILL = 'rigorous-review'
+export const RIGOROUS_REVIEW_SKILL_PATH = '/skills/rigorous-review/SKILL.md'
+
+const MAX_BODY_BYTES = 64 * 1024
+
+function readPluginVersion() {
+  try {
+    const text = fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')
+    const version = JSON.parse(text)?.version
+    return typeof version === 'string' ? version : '0.0.0'
+  } catch {
+    return '0.0.0'
+  }
+}
 
 /**
  * 状态键降级链：agent → session.id → sessionId → rootCallId → singleton。
@@ -64,14 +86,13 @@ function textOf(denial) {
  * @returns {{caps: object, missing: string[], config: object, dispose: () => void}}
  */
 export function createAdapter(ctx, rawConfig, log) {
-  const config = resolveConfig(rawConfig)
-  const toolsets = buildToolsets(config)
-  const envNoiseRe = buildEnvNoiseRe(config)
   const store = createStateStore()
   const disposers = []
 
   const { caps, missing } = probeCaps(ctx)
   const logger = log && typeof log.warn === 'function' ? log : createLogger(ctx)
+  const dataDir = logger?.dataDir
+  const version = readPluginVersion()
 
   const warn = (message) => {
     try { logger.warn(message) } catch { /* noop */ }
@@ -81,6 +102,28 @@ export function createAdapter(ctx, rawConfig, log) {
       if (typeof logger.error === 'function') logger.error(message)
       else logger.warn(message)
     } catch { /* noop */ }
+  }
+
+  // —— 配置三层合并：DEFAULT_CONFIG < cordis.patch.yml(rawConfig) < config.json ——
+  const persisted = loadConfigFile({ dataDir, log: logger })
+  if (persisted.error) warn(`[${PLUGIN_ID}] 持久化配置不可用（${persisted.error}），仅用 yml 与默认值`)
+
+  // runtime 里的三个字段会被配置接口就地改写，热更新不需要重启宿主
+  const runtime = {
+    config: mergeConfig(DEFAULT_CONFIG, rawConfig, persisted.config),
+    toolsets: null,
+    envNoiseRe: null,
+  }
+  const rebuilt = () => {
+    runtime.toolsets = buildToolsets(runtime.config)
+    runtime.envNoiseRe = buildEnvNoiseRe(runtime.config)
+  }
+  rebuilt()
+
+  const applyPatch = (patch) => {
+    runtime.config = mergeConfig(DEFAULT_CONFIG, rawConfig, persisted.config, patch)
+    rebuilt()
+    return runtime.config
   }
 
   if (missing.length > 0) {
@@ -152,8 +195,8 @@ export function createAdapter(ctx, rawConfig, log) {
       return evaluateGate({
         state,
         exec,
-        config,
-        toolsets,
+        config: runtime.config,
+        toolsets: runtime.toolsets,
         skipUnknownTool: caps.toolsGet || caps.toolsExecutable ? !toolIsKnown(exec) : false,
       })
     } catch (e) {
@@ -190,7 +233,14 @@ export function createAdapter(ctx, rawConfig, log) {
         try {
           const state = stateFor(exec)
           if (state) {
-            found = detectDrift({ state, exec, result, config, toolsets, envNoiseRe })
+            found = detectDrift({
+              state,
+              exec,
+              result,
+              config: runtime.config,
+              toolsets: runtime.toolsets,
+              envNoiseRe: runtime.envNoiseRe,
+            })
           }
         } catch (e) {
           warn(`[plan-and-pace-guard] drift detection failed (ignored): ${e?.message}`)
@@ -214,27 +264,166 @@ export function createAdapter(ctx, rawConfig, log) {
     warn('[plan-and-pace-guard] tools/post-execute missing; runtime drift correction disabled')
   }
 
-  // —— 4. 静态节奏引导 ——
-  if (config.guidance) {
-    if (caps.systemPromptSection) {
-      try {
-        push(ctx.systemPrompt.section({
-          name: 'plan-and-pace-guard',
-          order: config.sectionOrder,
-          text: () => renderGuidance(config),
-        }), 'systemPrompt.section')
-      } catch (e) {
-        warn(`[plan-and-pace-guard] section registration failed (name collision or bad order): ${e?.message}`)
-      }
-    } else {
-      warn('[plan-and-pace-guard] systemPrompt.section missing; static guidance disabled')
+  // —— 4. 静态节奏引导（text 是闭包，改配置后文本立即跟着变）——
+  // order 在注册时固定；sectionOrder 变更需要重新注册，故保留一个可替换的释放器。
+  let sectionDispose = null
+  const registerSection = () => {
+    if (sectionDispose) {
+      try { sectionDispose() } catch { /* noop */ }
+      sectionDispose = null
     }
+    if (!caps.systemPromptSection || !runtime.config.guidance) return
+    try {
+      const dispose = normalizeDispose(ctx.systemPrompt.section({
+        name: 'plan-and-pace-guard',
+        order: runtime.config.sectionOrder,
+        text: () => renderGuidance(runtime.config),
+      }))
+      let done = false
+      sectionDispose = () => {
+        if (done) return
+        done = true
+        dispose()
+      }
+      disposers.push(() => {
+        try { sectionDispose?.() } catch { /* noop */ }
+      })
+    } catch (e) {
+      warn(`[plan-and-pace-guard] section registration failed (name collision or bad order): ${e?.message}`)
+    }
+  }
+
+  if (caps.systemPromptSection) registerSection()
+  else warn('[plan-and-pace-guard] systemPrompt.section missing; static guidance disabled')
+
+  // —— 5. 配置 HTTP 接口（GET 读 / PUT、POST 写），失败只降级不打挂宿主 ——
+  const snapshot = () => ({
+    ok: true,
+    config: runtime.config,
+    defaults: DEFAULT_CONFIG,
+    missing,
+    version,
+    route: CONFIG_ROUTE,
+    capabilities: {
+      guard: Boolean(caps.toolsGuard),
+      preExecute: Boolean(caps.onPreExecute),
+      postExecute: Boolean(caps.onPostExecute),
+      section: Boolean(caps.systemPromptSection),
+      httpRoute: Boolean(caps.webServerRoute),
+    },
+    skill: { name: RIGOROUS_REVIEW_SKILL, path: RIGOROUS_REVIEW_SKILL_PATH },
+  })
+
+  const readBody = (req) => new Promise((resolve, reject) => {
+    const chunks = []
+    let size = 0
+    const cleanup = () => {
+      req.off?.('data', onData)
+      req.off?.('end', onEnd)
+      req.off?.('error', onError)
+    }
+    const onData = (chunk) => {
+      size += chunk?.length ?? 0
+      if (size > MAX_BODY_BYTES) {
+        cleanup()
+        reject(new Error('body too large'))
+        return
+      }
+      chunks.push(chunk)
+    }
+    const onEnd = () => {
+      cleanup()
+      resolve(Buffer.concat(chunks).toString('utf8'))
+    }
+    const onError = (e) => {
+      cleanup()
+      reject(e)
+    }
+    req.on('data', onData)
+    req.on('end', onEnd)
+    req.on('error', onError)
+  })
+
+  const sendJson = (res, status, payload) => {
+    const body = `${JSON.stringify(payload)}\n`
+    if (typeof res?.status === 'function') res.status(status)
+    else if (res) res.statusCode = status
+    if (typeof res?.setHeader === 'function') {
+      res.setHeader('content-type', 'application/json; charset=utf-8')
+      res.setHeader('cache-control', 'no-store')
+    }
+    if (typeof res?.end === 'function') res.end(body)
+  }
+
+  const handleConfigRoute = async (req, res) => {
+    try {
+      const method = String(req?.method ?? 'GET').toUpperCase()
+      if (method === 'GET' || method === 'HEAD') {
+        sendJson(res, 200, snapshot())
+        return
+      }
+      if (method !== 'PUT' && method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: `method not allowed: ${method}` })
+        return
+      }
+      let raw
+      try {
+        raw = await readBody(req)
+      } catch (e) {
+        sendJson(res, 413, { ok: false, error: e?.message ?? 'body read failed' })
+        return
+      }
+      let parsed
+      try {
+        parsed = raw.trim().length === 0 ? {} : JSON.parse(raw)
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: `invalid json: ${e?.message}` })
+        return
+      }
+      const verdict = validateConfigPatch(parsed)
+      if (!verdict.ok) {
+        sendJson(res, 400, { ok: false, error: 'invalid config', errors: verdict.errors })
+        return
+      }
+      // 就地热更新：闸门与漂移检测下一跳就读到新值，不需要重启宿主
+      applyPatch(verdict.config)
+      registerSection()
+      const saved = saveConfigFile(runtime.config, { dataDir, log: logger })
+      if (!saved.ok) warn(`[${PLUGIN_ID}] 配置仅内存生效（落盘失败：${saved.error ?? 'unknown'}）`)
+      sendJson(res, 200, { ...snapshot(), persisted: saved.ok, path: saved.path })
+    } catch (e) {
+      error(`[${PLUGIN_ID}] config route failed: ${e?.message}`)
+      try {
+        sendJson(res, 500, { ok: false, error: e?.message ?? 'internal error' })
+      } catch { /* noop */ }
+    }
+  }
+
+  if (caps.webServerRoute) {
+    try {
+      const webServer = readOptionalService(ctx, 'webServer')
+      if (!webServer || typeof webServer.register !== 'function') throw new Error('webServer service unavailable')
+      push(
+        webServer.register({ kind: 'exact', path: CONFIG_ROUTE, handler: handleConfigRoute }),
+        'webServer.register',
+      )
+    } catch (e) {
+      warn(`[${PLUGIN_ID}] config route registration failed (panel saves stay in memory): ${e?.message}`)
+    }
+  } else {
+    warn(`[${PLUGIN_ID}] webServer.register missing; settings panel falls back to in-memory only`)
   }
 
   return {
     caps,
     missing,
-    config,
+    get config() {
+      return runtime.config
+    },
+    runtime,
+    applyPatch,
+    snapshot,
+    handleConfigRoute,
     disposers,
     /** 把 dispose 挂到 cordis 生命周期上。宿主无 effect 时退到 'dispose' 事件；两者都没有则保持手动释放。 */
     mount(owner) {
