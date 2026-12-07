@@ -62,16 +62,38 @@ export function loadConfigFile(options = {}) {
     return { config: null, path: file, error: e?.code === 'ENOENT' ? null : (e?.message ?? 'read failed') }
   }
   try {
-    const parsed = JSON.parse(text)
+    const cleanText = text.replace(/^\uFEFF/, '')
+    const parsed = JSON.parse(cleanText)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       warn(`[${PLUGIN_ID}] ${CONFIG_FILE_NAME} 不是对象，忽略`)
       return { config: null, path: file, error: 'not an object' }
     }
     return { config: parsed, path: file, error: null }
   } catch (e) {
+    try {
+      fs.copyFileSync(file, `${file}.bak-${Date.now()}`)
+      const baks = fs.readdirSync(dir)
+        .filter((n) => n.startsWith(`${CONFIG_FILE_NAME}.bak-`))
+        .sort()
+      while (baks.length > 5) {
+        const oldest = baks.shift()
+        if (oldest) fs.rmSync(path.join(dir, oldest), { force: true })
+      }
+    } catch { /* noop */ }
     warn(`[${PLUGIN_ID}] ${CONFIG_FILE_NAME} 解析失败，忽略：${e?.message}`)
     return { config: null, path: file, error: e?.message ?? 'parse failed' }
   }
+}
+
+function sleepSync(ms) {
+  if (typeof SharedArrayBuffer === 'function' && typeof Atomics?.wait === 'function') {
+    try {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+      return
+    } catch { /* fall through */ }
+  }
+  const deadline = Date.now() + ms
+  while (Date.now() < deadline) { /* busy wait */ }
 }
 
 /**
@@ -85,14 +107,40 @@ export function saveConfigFile(config, options = {}) {
   const dir = resolveDataDir(options.dataDir)
   if (!dir) return { ok: false, path: null, error: 'no dsh home' }
   const file = path.join(dir, CONFIG_FILE_NAME)
-  const tmp = `${file}.tmp-${process.pid}`
+  const payload = `${JSON.stringify(config, null, 2)}\n`
+  let tmp = null
   try {
     fs.mkdirSync(dir, { recursive: true })
-    fs.writeFileSync(tmp, `${JSON.stringify(config, null, 2)}\n`, 'utf8')
-    fs.renameSync(tmp, file)
+    for (let attempt = 0; ; attempt++) {
+      const candidate = `${file}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
+      try {
+        fs.writeFileSync(candidate, payload, { encoding: 'utf8', flag: 'wx' })
+        tmp = candidate
+        break
+      } catch (err) {
+        if (err?.code === 'EEXIST' && attempt < 8) {
+          continue
+        }
+        throw err
+      }
+    }
+    for (let attempt = 0; ; attempt++) {
+      try {
+        fs.renameSync(tmp, file)
+        break
+      } catch (err) {
+        if ((err?.code === 'EPERM' || err?.code === 'EBUSY') && attempt < 3) {
+          sleepSync(20)
+          continue
+        }
+        throw err
+      }
+    }
     return { ok: true, path: file, error: null }
   } catch (e) {
-    try { fs.rmSync(tmp, { force: true }) } catch { /* noop */ }
+    if (tmp) {
+      try { fs.rmSync(tmp, { force: true }) } catch { /* noop */ }
+    }
     warn(`[${PLUGIN_ID}] 写入 ${CONFIG_FILE_NAME} 失败，仅内存生效：${e?.message}`)
     return { ok: false, path: file, error: e?.message ?? 'write failed' }
   }

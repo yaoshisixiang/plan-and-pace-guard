@@ -3,14 +3,18 @@
  * 纯函数，不接触宿主；允许 node:path / node:crypto 这类纯计算依赖。
  */
 
+import os from 'node:os'
 import path from 'node:path'
 
 export const PLAN_TOOL = 'submit_plan'
 
 export const CODE_EXTS = new Set([
   '.py', '.ps1', '.sh', '.bat', '.cmd',
-  '.js', '.mjs', '.cjs', '.ts', '.mts',
+  '.js', '.mjs', '.cjs', '.jsx', '.ts', '.mts', '.cts', '.tsx',
   '.vbs', '.psm1',
+  '.go', '.rs', '.java', '.kt', '.kts', '.cs',
+  '.c', '.h', '.cpp', '.cc', '.hpp',
+  '.rb', '.php', '.swift', '.scala', '.vue', '.svelte', '.lua', '.dart', '.zig',
 ])
 
 export const MUTATE_TOOLS = new Set([
@@ -85,7 +89,7 @@ export function normalizePath(p) {
 export function extractTargetPaths(args, toolName) {
   if (toolName === 'apply_patch' && typeof args?.input === 'string') {
     const out = []
-    const re = /^\*\*\* (?:Add|Update|Delete) File:\s*(.+)$/gm
+    const re = /^\*\*\* (?:(?:Add|Update|Delete) File|Move to):\s*(.+)$/gm
     let m
     while ((m = re.exec(args.input)) !== null) {
       const np = normalizePath(m[1])
@@ -94,9 +98,17 @@ export function extractTargetPaths(args, toolName) {
     return out
   }
   for (const key of ['file_path', 'path', 'filePath', 'target_file', 'filename']) {
-    if (typeof args?.[key] === 'string' && args[key].trim()) {
-      const np = normalizePath(args[key])
-      return np ? [np] : []
+    const val = args?.[key]
+    if (typeof val === 'string' && val.trim()) {
+      const np = normalizePath(val)
+      if (np) return [np]
+    }
+    if (Array.isArray(val)) {
+      const out = val
+        .filter((item) => typeof item === 'string' && item.trim())
+        .map((item) => normalizePath(item))
+        .filter(Boolean)
+      if (out.length > 0) return out
     }
   }
   return []
@@ -106,6 +118,15 @@ export function isCodeFile(filePath) {
   if (!filePath || typeof filePath !== 'string') return false
   const ext = path.extname(filePath).toLowerCase()
   return CODE_EXTS.has(ext)
+}
+
+export function isTempScriptPath(filePath) {
+  if (!isCodeFile(filePath)) return false
+  const norm = normalizePath(filePath)
+  if (!norm) return false
+  const tmpNorm = normalizePath(os.tmpdir())
+  if (tmpNorm && (norm === tmpNorm || norm.startsWith(tmpNorm + path.sep))) return true
+  return /[\\/]appdata[\\/]local[\\/]temp[\\/]/i.test(norm) || /^\/(?:tmp|var\/tmp)[\\/]/i.test(norm)
 }
 
 export function basenameOf(filePath) {

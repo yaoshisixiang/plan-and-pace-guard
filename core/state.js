@@ -18,6 +18,12 @@ export function createState() {
     wrfPhase: 'idle', // idle -> wrote -> failed
     consecutiveCmdFailures: 0,
     cooldownUntilStep: 0,
+    hasMutatedCode: false,
+    postEditVerifySteps: 0,
+    totalPostEditVerifySteps: 0,
+    tempScriptBlockedCount: 0,
+    readFiles: new Set(),
+    preEditShellSteps: 0,
   }
 }
 
@@ -54,4 +60,6 @@ export const STATE_KEYS = [
   'planned', 'plannedFiles', 'planGateFired', 'c5GateFired', 'codeFilesTouched',
   'codeWriteCounts', 'codeWriteWarnedFiles', 'stepCounter', 'lastReadFile',
   'consecutiveMicroReads', 'wrfPhase', 'consecutiveCmdFailures', 'cooldownUntilStep',
+  'hasMutatedCode', 'postEditVerifySteps', 'totalPostEditVerifySteps', 'tempScriptBlockedCount',
+  'readFiles', 'preEditShellSteps',
 ]

@@ -5,11 +5,11 @@
 
 export const TURBO_DEFAULT_CONFIG = {
   enabled: true,
-  forcePlanMode: 'after-read', // 'after-read' | 'first-step' | 'off'
+  forcePlanMode: 'off', // 'after-read' | 'first-step' | 'off'
   forcePlanAfterSteps: 1,
-  forcePlanEffort: 'low', // 'low' | 'keep'
-  forcePlanOnFirstStep: true,
-  periodicAnchorEveryN: 6,
+  forcePlanEffort: 'keep', // 'keep' | 'low'
+  forcePlanOnFirstStep: false,
+  periodicAnchorEveryN: 0,
   reviewAnchorEveryN: 4,
   maxTrackedSessions: 200,
   whitelistHosts: ['api.commandcode.ai', 'api.deepseek.com'],
@@ -17,11 +17,12 @@ export const TURBO_DEFAULT_CONFIG = {
 }
 
 function normalizeForcePlanMode(cfg) {
-  if (cfg.forcePlanOnFirstStep === false) return 'off'
   if (cfg.forcePlanMode === 'after-read' || cfg.forcePlanMode === 'first-step' || cfg.forcePlanMode === 'off') {
     return cfg.forcePlanMode
   }
-  return 'after-read'
+  if (cfg.forcePlanOnFirstStep === false) return 'off'
+  if (cfg.forcePlanOnFirstStep === true) return 'after-read'
+  return 'off'
 }
 
 export function createTurboTracker(initialConfig = {}) {
@@ -33,7 +34,7 @@ export function createTurboTracker(initialConfig = {}) {
       : [...TURBO_DEFAULT_CONFIG.whitelistHosts],
   }
   config.forcePlanMode = normalizeForcePlanMode(config)
-  if (config.forcePlanEffort !== 'keep') config.forcePlanEffort = 'low'
+  if (config.forcePlanEffort !== 'low') config.forcePlanEffort = 'keep'
   config.forcePlanAfterSteps = Math.max(0, Math.floor(Number(config.forcePlanAfterSteps) || 0))
   config.reviewAnchorEveryN = Math.max(0, Math.floor(Number(config.reviewAnchorEveryN ?? TURBO_DEFAULT_CONFIG.reviewAnchorEveryN) || 0))
   config.debugLog = Boolean(config.debugLog)
@@ -107,6 +108,9 @@ export function createTurboTracker(initialConfig = {}) {
 
   function resolveEffectiveDirective(sessionKey, baseDirective, isReview) {
     if (!baseDirective || !config.enabled) return baseDirective
+    if (isReview) {
+      baseDirective = { ...baseDirective, forcePlan: false, reviewMode: true }
+    }
     if (baseDirective.forcePlan) return baseDirective
     if (baseDirective.midSystemAnchor) {
       return isReview ? { ...baseDirective, reviewMode: true } : baseDirective
@@ -172,14 +176,16 @@ export function createTurboTracker(initialConfig = {}) {
   function updateConfig(patch) {
     if (!patch || typeof patch !== 'object') return getConfig()
     if (typeof patch.enabled === 'boolean') config.enabled = patch.enabled
-    if (typeof patch.forcePlanOnFirstStep === 'boolean') {
-      config.forcePlanOnFirstStep = patch.forcePlanOnFirstStep
-      if (patch.forcePlanOnFirstStep === false && patch.forcePlanMode === undefined) {
-        config.forcePlanMode = 'off'
-      }
-    }
-    if (patch.forcePlanMode === 'after-read' || patch.forcePlanMode === 'first-step' || patch.forcePlanMode === 'off') {
+    const hasExplicitMode =
+      patch.forcePlanMode === 'after-read' ||
+      patch.forcePlanMode === 'first-step' ||
+      patch.forcePlanMode === 'off'
+    if (hasExplicitMode) {
       config.forcePlanMode = patch.forcePlanMode
+      config.forcePlanOnFirstStep = patch.forcePlanMode !== 'off'
+    } else if (typeof patch.forcePlanOnFirstStep === 'boolean') {
+      config.forcePlanOnFirstStep = patch.forcePlanOnFirstStep
+      config.forcePlanMode = patch.forcePlanOnFirstStep ? 'first-step' : 'off'
     }
     if (typeof patch.forcePlanAfterSteps === 'number' && Number.isFinite(patch.forcePlanAfterSteps) && patch.forcePlanAfterSteps >= 0) {
       config.forcePlanAfterSteps = Math.floor(patch.forcePlanAfterSteps)

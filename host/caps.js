@@ -9,7 +9,7 @@
 const PROBES = [
   ['effect', (c) => typeof c?.effect === 'function'],
   ['logger', (c) => typeof c?.logger?.warn === 'function'],
-  ['systemPromptSection', (c) => typeof c?.systemPrompt?.section === 'function'],
+  ['systemPromptSection', (c) => typeof readOptionalService(c, 'systemPrompt')?.section === 'function'],
   ['toolsRegister', (c) => typeof c?.tools?.register === 'function'],
   ['toolsGet', (c) => typeof c?.tools?.get === 'function'],
   ['toolsExecutable', (c) => typeof c?.tools?.executable === 'function'],

@@ -22,10 +22,11 @@ const WORKSPACE_TOOL_RE =
 const WORKLOAD_INTENT_RE =
   /(修复|实现|重构|新增|修改|编写|审查|测试|调试|优化|迁移|排查|review|fix|implement|refactor|create|update|migrate|debug|audit|test)/i
 
-const MUTATING_TOOL_RE = /^(edit|edit_file|write|write_file|create_file|apply_patch|str_replace_editor)$/i
-const READ_SEARCH_TOOL_RE = /^(read|read_file|glob|grep|pwsh|bash|sh|find_files|list_dir|mcp__fast__)/i
+const MUTATING_TOOL_RE = /(?:^|__|_)(edit|edit_file|write|write_file|create_file|apply_patch|str_replace_editor)$/i
+const SHELL_TOOL_RE = /(?:^|__|_)(pwsh|bash|sh|shell|terminal_send|run_code|exec)$/i
+const READ_SEARCH_TOOL_RE = /^(read|read_file|glob|grep|find_files|list_dir|mcp__fast__)/i
 const REVIEW_PROMPT_RE = /(只读审查|证伪审查|read-only\s+review|review\s+only|juror|Blocker.*Major)/i
-const CODING_DELEGATION_PROMPT_RE = /(修复项目|实现.*特性|审查子代理|派生.*审查|修改前先)/i
+const CODING_DELEGATION_PROMPT_RE = /(修复项目|修复.*缺陷|实现.*特性|修改前先|改代码|修改代码)/i
 
 function extractTextContent(content) {
   if (typeof content === 'string') return content
@@ -87,8 +88,10 @@ export function isReadOnlyReviewContext(messages, tools) {
     : []
   if (toolNames.length > 0) {
     const hasMutating = toolNames.some((n) => MUTATING_TOOL_RE.test(n))
+    const hasShell = toolNames.some((n) => SHELL_TOOL_RE.test(n))
     const hasRead = toolNames.some((n) => READ_SEARCH_TOOL_RE.test(n))
-    if (!hasMutating && hasRead) return true
+    if (hasMutating) return false
+    if (hasRead && !hasShell) return true
   }
   const firstUser = Array.isArray(messages) ? messages.find((m) => m?.role === 'user') : null
   if (firstUser) {
@@ -99,7 +102,7 @@ export function isReadOnlyReviewContext(messages, tools) {
   return false
 }
 
-function unwrapTargetUrl(urlStr) {
+export function unwrapTargetUrl(urlStr) {
   let parsed
   try {
     parsed = new URL(String(urlStr || ''))
@@ -118,6 +121,12 @@ function unwrapTargetUrl(urlStr) {
         } catch {
           innerUrl = null
         }
+      }
+    }
+    if (!innerUrl) {
+      const qUrl = parsed.searchParams.get('url') || parsed.searchParams.get('target')
+      if (qUrl && /^https?:\/\//i.test(qUrl)) {
+        innerUrl = qUrl
       }
     }
     if (innerUrl) {
@@ -185,7 +194,7 @@ export function rewritePayload(protocol, rawBody, directive = {}) {
     return { modified: false, body: rawBody, reason: 'no-directive' }
   }
 
-  const canForcePlan = forcePlan && hasToolNamed(rawBody.tools, PLAN_TOOL_NAME)
+  const canForcePlan = forcePlan && !directive.reviewMode && hasToolNamed(rawBody.tools, PLAN_TOOL_NAME)
   if (forcePlan && !canForcePlan && !midSystemAnchor) {
     return { modified: false, body: rawBody, reason: 'missing-submit-plan-tool' }
   }
@@ -208,8 +217,8 @@ export function rewritePayload(protocol, rawBody, directive = {}) {
 
   if (protocol === 'openai-completions') {
     if (Array.isArray(body.messages) && body.messages.length > 0) {
-      // Append at tail so messages[0..N-1] stay byte-identical and preserve KV prefix cache
-      body.messages.push({ role: 'system', content: systemText })
+      // Append as a tail user reminder so OpenAI-compatible gateways never hoist system messages to index 0 and bust KV cache
+      body.messages.push({ role: 'user', content: `[Runtime Guard] ${systemText}` })
       modified = true
     }
     if (canForcePlan) {
@@ -223,25 +232,45 @@ export function rewritePayload(protocol, rawBody, directive = {}) {
   }
 
   if (protocol === 'deepseek-anthropic') {
+    let injectedAnchor = false
     if (Array.isArray(body.messages)) {
       const lastUserIdx = findLastIndex(body.messages, (m) => m?.role === 'user')
-      // dsh-llm-deepseek requires in-history system updates to immediately follow a user or tool_result turn
-      if (lastUserIdx > 0 && body.messages[lastUserIdx - 1]?.role === 'user') {
-        body.messages.splice(lastUserIdx, 0, {
-          role: 'system',
-          content: [{ type: 'text', text: systemText }],
-        })
+      if (lastUserIdx >= 0) {
+        const targetMsg = body.messages[lastUserIdx]
+        const nextContent = Array.isArray(targetMsg.content)
+          ? [...targetMsg.content, { type: 'text', text: systemText }]
+          : typeof targetMsg.content === 'string' && targetMsg.content.length > 0
+            ? [{ type: 'text', text: targetMsg.content }, { type: 'text', text: systemText }]
+            : [{ type: 'text', text: systemText }]
+        body.messages[lastUserIdx] = {
+          ...targetMsg,
+          content: nextContent,
+        }
+        injectedAnchor = true
         modified = true
       }
     }
+    const thinkingEnabled = body.thinking?.type === 'enabled'
+    const appliedForcePlan = canForcePlan && !thinkingEnabled
     if (canForcePlan) {
-      body.tool_choice = { type: 'tool', name: PLAN_TOOL_NAME }
+      if (!thinkingEnabled) {
+        body.tool_choice = { type: 'tool', name: PLAN_TOOL_NAME }
+      }
       if (directive.forcePlanEffort === 'low' && body.thinking?.type !== 'disabled') {
         body.output_config = { ...(rawBody.output_config || {}), effort: 'low' }
       }
-      modified = true
+      if (!thinkingEnabled || (directive.forcePlanEffort === 'low' && body.thinking?.type !== 'disabled')) {
+        modified = true
+      }
     }
-    return { modified, body, reason: modified ? (canForcePlan ? 'anthropic-force-plan' : 'anthropic-anchor') : 'no-op' }
+    const reason = !modified
+      ? 'no-op'
+      : appliedForcePlan
+        ? 'anthropic-force-plan'
+        : canForcePlan && thinkingEnabled && injectedAnchor
+          ? 'anthropic-anchor-forced'
+          : 'anthropic-anchor'
+    return { modified, body, reason }
   }
 
   return { modified: false, body: rawBody, reason: 'unsupported-protocol' }

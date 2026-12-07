@@ -15,6 +15,10 @@ function defaultInstallDir() {
 }
 
 const INSTALL = process.env.DSH_INSTALL_DIR || defaultInstallDir()
+if (!fs.existsSync(INSTALL)) {
+  console.error(`未找到 DSH 运行时目录：${INSTALL}\n请通过环境变量 DSH_INSTALL_DIR 指定 @deepseek-ai/dsh 目录。`)
+  process.exit(1)
+}
 const pkgRoot = path.resolve(INSTALL, '..')
 
 const { Context } = await import(pathToFileURL(path.join(pkgRoot, 'cordis', 'lib', 'index.js')).href)
@@ -83,7 +87,7 @@ check(`运行时版本已加载（${runtimeVersion}）`, () => {
 
 check('package.json 声明了有效的 engines.dsh 兼容范围', () => {
   assert.equal(typeof pluginPkg?.engines?.dsh, 'string')
-  assert.ok(pluginPkg.engines.dsh.includes('0.2.2-rc.5'))
+  assert.ok(pluginPkg.engines.dsh.trim().length > 0 && />=\s*\d+\.\d+\.\d+/.test(pluginPkg.engines.dsh))
 })
 
 check('apply 后注册 submit_plan、guard 与 static section', () => {

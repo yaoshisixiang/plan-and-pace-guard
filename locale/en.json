@@ -1,0 +1,12 @@
+{
+  "meta": {
+    "title": "Plan and Pace Guard",
+    "description": "Enforces pre-edit planning gates (A-E), real-time pace/rework drift correction, and Turbo KV-cache protocol rewriting across light, standard, and strict profiles.",
+    "detail": "Prevents premature coding and serial trial-and-error through five synchronous tool gates (A-E), post-execute drift/verification budget tracking, orthogonal subagent and review-tier policies, and an interactive Settings Dossier with a live ProfileCapsule switch."
+  },
+  "tools": {
+    "submit_plan": {
+      "description": "Submit a concrete execution plan (goal, files to read/modify, verification command) before writing code or modifying phase scope."
+    }
+  }
+}

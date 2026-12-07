@@ -8,7 +8,7 @@
 import { createAdapter } from './host/adapter.js'
 
 export const name = 'plan-and-pace-guard'
-export const inject = ['tools', 'systemPrompt']
+export const inject = ['tools']
 
 export function apply(ctx, config) {
   try {

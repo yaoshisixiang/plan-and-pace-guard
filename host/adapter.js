@@ -10,11 +10,14 @@
  */
 
 import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { probeCaps, createLogger, readOptionalService } from './caps.js'
-import { mergeConfig, validateConfigPatch, DEFAULT_CONFIG } from '../core/config.js'
+import { mergeConfig, validateConfigPatch, getEffectiveConfig, DEFAULT_CONFIG } from '../core/config.js'
 import { loadConfigFile, saveConfigFile, PLUGIN_ID } from './store.js'
 import { createTurboRuntime } from './turbo.js'
+import { createUpdater } from './updater.js'
 import { createStateStore } from '../core/state.js'
 import {
   buildToolsets,
@@ -33,12 +36,140 @@ export const SINGLETON_KEY = 'singleton'
 
 /** 配置接口路径：GET 读，PUT 写。两法共用一个 exact 路由（重复注册会抛）。 */
 export const CONFIG_ROUTE = `/api/${PLUGIN_ID}/config`
+export const VERSION_ROUTE = `/api/${PLUGIN_ID}/version`
+export const UPDATE_ROUTE = `/api/${PLUGIN_ID}/version/update`
 
 /** 随插件打包的内置技能，供设置面板显示状态。 */
 export const RIGOROUS_REVIEW_SKILL = 'rigorous-review'
 export const RIGOROUS_REVIEW_SKILL_PATH = '/skills/rigorous-review/SKILL.md'
 
 const MAX_BODY_BYTES = 64 * 1024
+const ALLOWED_LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
+
+function sendJson(res, status, payload, { headOnly = false } = {}) {
+  const body = `${JSON.stringify(payload)}\n`
+  if (typeof res?.status === 'function') res.status(status)
+  else if (res) res.statusCode = status
+  if (typeof res?.setHeader === 'function') {
+    res.setHeader('content-type', 'application/json; charset=utf-8')
+    res.setHeader('cache-control', 'no-store')
+    res.setHeader('content-length', String(Buffer.byteLength(body)))
+  }
+  if (typeof res?.end === 'function') {
+    if (headOnly) res.end()
+    else res.end(body)
+  }
+}
+
+function extractHostname(rawHost) {
+  const hostStr = String(rawHost).trim().toLowerCase()
+  if (hostStr.startsWith('[')) {
+    const idx = hostStr.indexOf(']')
+    if (idx > 0 && (idx === hostStr.length - 1 || hostStr[idx + 1] === ':')) {
+      return hostStr.slice(0, idx + 1)
+    }
+    return hostStr
+  }
+  const firstColon = hostStr.indexOf(':')
+  const lastColon = hostStr.lastIndexOf(':')
+  if (firstColon !== -1 && firstColon === lastColon) {
+    return hostStr.slice(0, firstColon)
+  }
+  return hostStr
+}
+
+function normalizeHostHeader(hostStr, protocol) {
+  const lower = String(hostStr).trim().toLowerCase()
+  if ((protocol === 'http:' && lower.endsWith(':80')) || (protocol === 'https:' && lower.endsWith(':443'))) {
+    return lower.slice(0, lower.lastIndexOf(':'))
+  }
+  return lower
+}
+
+/**
+ * 校验 HTTP 请求是否来自受信任的本机同源上下文。
+ * 拒绝远端 Host、cross-site/cross-origin 请求与非 JSON 写请求。
+ */
+export function allowLocalRequest(ctx, req, res, { checkContentType = false } = {}) {
+  let rejected = false
+  try {
+    rejected = Boolean(readOptionalService(ctx, 'connection')?.requestRejection?.(req))
+  } catch {
+    rejected = true
+  }
+  if (rejected) {
+    sendJson(res, 403, { ok: false, error: 'forbidden' })
+    return false
+  }
+  const rawHost = req?.headers?.host
+  let cleanHost = null
+  if (rawHost !== undefined && rawHost !== null) {
+    const hostStr = Array.isArray(rawHost) ? rawHost.join(',') : String(rawHost)
+    if (!hostStr || /[,\s]/.test(hostStr)) {
+      sendJson(res, 403, { ok: false, error: 'forbidden host' })
+      return false
+    }
+    const hostname = extractHostname(hostStr)
+    if (!ALLOWED_LOCAL_HOSTS.has(hostname)) {
+      sendJson(res, 403, { ok: false, error: 'forbidden host' })
+      return false
+    }
+    cleanHost = hostStr.toLowerCase()
+  }
+  if (String(req?.headers?.['sec-fetch-site'] || '').toLowerCase() === 'cross-site') {
+    sendJson(res, 403, { ok: false, error: 'cross-site forbidden' })
+    return false
+  }
+  const origin = req?.headers?.origin
+  if (origin !== undefined && origin !== null && origin !== '') {
+    if (String(origin).trim().toLowerCase() === 'null') {
+      sendJson(res, 403, { ok: false, error: 'cross-origin forbidden' })
+      return false
+    }
+    let originUrl
+    try {
+      originUrl = new URL(String(origin))
+    } catch {
+      sendJson(res, 403, { ok: false, error: 'cross-origin forbidden' })
+      return false
+    }
+    if (!cleanHost) {
+      sendJson(res, 403, { ok: false, error: 'cross-origin forbidden' })
+      return false
+    }
+    let normalizedHost
+    if (originUrl.protocol === 'http:' || originUrl.protocol === 'https:') {
+      try {
+        const parsedHost = new URL(`${originUrl.protocol}//${cleanHost}`)
+        if (parsedHost.username || parsedHost.password || parsedHost.pathname !== '/' || parsedHost.search || parsedHost.hash) {
+          sendJson(res, 403, { ok: false, error: 'cross-origin forbidden' })
+          return false
+        }
+        normalizedHost = parsedHost.host
+      } catch {
+        sendJson(res, 403, { ok: false, error: 'cross-origin forbidden' })
+        return false
+      }
+    } else {
+      normalizedHost = normalizeHostHeader(cleanHost, originUrl.protocol)
+    }
+    const normalizedOriginHost = normalizeHostHeader(originUrl.host, originUrl.protocol)
+    if (normalizedOriginHost !== normalizedHost) {
+      sendJson(res, 403, { ok: false, error: 'cross-origin forbidden' })
+      return false
+    }
+  }
+  if (checkContentType) {
+    const rawCt = req?.headers?.['content-type']
+    const ctStr = Array.isArray(rawCt) ? rawCt.join(',') : (typeof rawCt === 'string' ? rawCt : '')
+    const mediaType = ctStr.split(';')[0].trim().toLowerCase()
+    if (mediaType !== 'application/json') {
+      sendJson(res, 415, { ok: false, error: 'unsupported media type' })
+      return false
+    }
+  }
+  return true
+}
 
 function readPluginVersion() {
   try {
@@ -109,28 +240,37 @@ export function createAdapter(ctx, rawConfig, log) {
   const persisted = loadConfigFile({ dataDir, log: logger })
   if (persisted.error) warn(`[${PLUGIN_ID}] 持久化配置不可用（${persisted.error}），仅用 yml 与默认值`)
 
-  // runtime 里的三个字段会被配置接口就地改写，热更新不需要重启宿主
+  // runtime 里的字段会被配置接口就地改写，热更新不需要重启宿主
   const runtime = {
     config: mergeConfig(DEFAULT_CONFIG, rawConfig, persisted.config),
+    effective: null,
     toolsets: null,
     envNoiseRe: null,
   }
   const rebuilt = () => {
-    runtime.toolsets = buildToolsets(runtime.config)
-    runtime.envNoiseRe = buildEnvNoiseRe(runtime.config)
+    runtime.effective = getEffectiveConfig(runtime.config)
+    runtime.toolsets = buildToolsets(runtime.effective)
+    runtime.envNoiseRe = buildEnvNoiseRe(runtime.effective)
   }
   rebuilt()
 
-  const turbo = createTurboRuntime({ ctx, config: runtime.config.turbo, logger, dataDir })
+  const turbo = createTurboRuntime({ ctx, config: runtime.effective.turbo, logger, dataDir })
   turbo.mount(ctx)
   disposers.push(() => {
     try { turbo.dispose() } catch { /* noop */ }
   })
 
+  const pluginDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const updater = createUpdater({ pluginDir, runningVersion: version, ctx, logger })
+  disposers.push(() => {
+    try { updater.dispose?.() } catch { /* noop */ }
+  })
+
   const applyPatch = (patch) => {
-    runtime.config = mergeConfig(DEFAULT_CONFIG, rawConfig, persisted.config, patch)
+    const p = patch && typeof patch === 'object' ? patch : {}
+    runtime.config = mergeConfig(runtime.config, p)
     rebuilt()
-    turbo.updateConfig(runtime.config.turbo)
+    turbo.updateConfig(runtime.effective.turbo)
     return runtime.config
   }
 
@@ -199,13 +339,14 @@ export function createAdapter(ctx, rawConfig, log) {
   // —— 2. 同步闸门：guard 优先，退 pre-execute，再缺则关闭 ——
   const gateFn = (exec) => {
     try {
+      if (runtime.effective.enabled === false) return undefined
       if (!exec || typeof exec.name !== 'string') return undefined
       const state = stateFor(exec)
       if (!state) return undefined
       return evaluateGate({
         state,
         exec,
-        config: runtime.config,
+        config: runtime.effective,
         toolsets: runtime.toolsets,
         skipUnknownTool: caps.toolsGet || caps.toolsExecutable ? !toolIsKnown(exec) : false,
       })
@@ -239,6 +380,7 @@ export function createAdapter(ctx, rawConfig, log) {
   if (caps.onPostExecute) {
     try {
       push(ctx.on('tools/post-execute', async (exec, result, next) => {
+        if (runtime.effective.enabled === false) return next()
         let found
         try {
           const state = stateFor(exec)
@@ -247,7 +389,7 @@ export function createAdapter(ctx, rawConfig, log) {
               state,
               exec,
               result,
-              config: runtime.config,
+              config: runtime.effective,
               toolsets: runtime.toolsets,
               envNoiseRe: runtime.envNoiseRe,
             })
@@ -277,39 +419,79 @@ export function createAdapter(ctx, rawConfig, log) {
   // —— 4. 静态节奏引导（text 是闭包，改配置后文本立即跟着变）——
   // order 在注册时固定；sectionOrder 变更需要重新注册，故保留一个可替换的释放器。
   let sectionDispose = null
-  const registerSection = () => {
+  let activeSystemPrompt = readOptionalService(ctx, 'systemPrompt')
+  let sectionActive = false
+  disposers.push(() => {
+    sectionActive = false
+    try { sectionDispose?.() } catch { /* noop */ }
+    sectionDispose = null
+  })
+  const registerSection = (spOverride = null) => {
     if (sectionDispose) {
       try { sectionDispose() } catch { /* noop */ }
       sectionDispose = null
+      sectionActive = false
     }
-    if (!caps.systemPromptSection || !runtime.config.guidance) return
+    const sp = spOverride || activeSystemPrompt || readOptionalService(ctx, 'systemPrompt')
+    if (!sp || typeof sp.section !== 'function') return false
+    activeSystemPrompt = sp
+    if (runtime.effective.enabled === false || !runtime.effective.guidance) return false
     try {
-      const dispose = normalizeDispose(ctx.systemPrompt.section({
+      const dispose = normalizeDispose(sp.section({
         name: 'plan-and-pace-guard',
         order: runtime.config.sectionOrder,
-        text: () => renderGuidance(runtime.config),
+        text: () => renderGuidance(runtime.effective),
       }))
+      sectionActive = true
       let done = false
       sectionDispose = () => {
         if (done) return
         done = true
+        sectionActive = false
         dispose()
       }
-      disposers.push(() => {
-        try { sectionDispose?.() } catch { /* noop */ }
-      })
+      return true
     } catch (e) {
+      sectionActive = false
       warn(`[plan-and-pace-guard] section registration failed (name collision or bad order): ${e?.message}`)
+      return false
     }
   }
 
-  if (caps.systemPromptSection) registerSection()
-  else warn('[plan-and-pace-guard] systemPrompt.section missing; static guidance disabled')
+  if (typeof ctx?.inject === 'function') {
+    try {
+      push(
+        ctx.inject(['systemPrompt'], (scopedCtx) => {
+          const sp = readOptionalService(scopedCtx, 'systemPrompt') || scopedCtx?.systemPrompt
+          if (sp && typeof sp.section === 'function') {
+            activeSystemPrompt = sp
+            registerSection(sp)
+            if (typeof scopedCtx?.effect === 'function') {
+              scopedCtx.effect(() => () => {
+                try { sectionDispose?.() } catch { /* noop */ }
+                sectionDispose = null
+                sectionActive = false
+              }, `${PLUGIN_ID}: systemPrompt section`)
+            }
+          }
+        }),
+        'ctx.inject(systemPrompt)',
+      )
+    } catch (e) {
+      warn(`[${PLUGIN_ID}] systemPrompt inject failed: ${e?.message}`)
+    }
+  }
+  if (!sectionActive && caps.systemPromptSection) {
+    registerSection()
+  } else if (!sectionActive && !caps.systemPromptSection) {
+    warn('[plan-and-pace-guard] systemPrompt.section missing; waiting for delayed injection')
+  }
 
   // —— 5. 配置 HTTP 接口（GET 读 / PUT、POST 写），失败只降级不打挂宿主 ——
   const snapshot = () => ({
     ok: true,
     config: runtime.config,
+    effective: runtime.effective,
     defaults: DEFAULT_CONFIG,
     missing,
     version,
@@ -318,7 +500,7 @@ export function createAdapter(ctx, rawConfig, log) {
       guard: Boolean(caps.toolsGuard),
       preExecute: Boolean(caps.onPreExecute),
       postExecute: Boolean(caps.onPostExecute),
-      section: Boolean(caps.systemPromptSection),
+      section: Boolean(sectionActive || activeSystemPrompt?.section || readOptionalService(ctx, 'systemPrompt')?.section),
       httpRoute: Boolean(caps.webServerRoute),
     },
     skill: { name: RIGOROUS_REVIEW_SKILL, path: RIGOROUS_REVIEW_SKILL_PATH },
@@ -355,22 +537,14 @@ export function createAdapter(ctx, rawConfig, log) {
     req.on('error', onError)
   })
 
-  const sendJson = (res, status, payload) => {
-    const body = `${JSON.stringify(payload)}\n`
-    if (typeof res?.status === 'function') res.status(status)
-    else if (res) res.statusCode = status
-    if (typeof res?.setHeader === 'function') {
-      res.setHeader('content-type', 'application/json; charset=utf-8')
-      res.setHeader('cache-control', 'no-store')
-    }
-    if (typeof res?.end === 'function') res.end(body)
-  }
-
   const handleConfigRoute = async (req, res) => {
     try {
       const method = String(req?.method ?? 'GET').toUpperCase()
+      if (!allowLocalRequest(ctx, req, res, { checkContentType: method === 'PUT' || method === 'POST' })) {
+        return
+      }
       if (method === 'GET' || method === 'HEAD') {
-        sendJson(res, 200, snapshot())
+        sendJson(res, 200, snapshot(), { headOnly: method === 'HEAD' })
         return
       }
       if (method !== 'PUT' && method !== 'POST') {
@@ -396,8 +570,8 @@ export function createAdapter(ctx, rawConfig, log) {
         sendJson(res, 400, { ok: false, error: 'invalid config', errors: verdict.errors })
         return
       }
-      // 就地热更新：闸门与漂移检测下一跳就读到新值，不需要重启宿主
-      applyPatch(verdict.config)
+      // 就地热更新：闸门、引导与 Turbo 下一跳就读到新值，不需要重启宿主
+      applyPatch(verdict.patch ?? verdict.config)
       registerSection()
       const saved = saveConfigFile(runtime.config, { dataDir, log: logger })
       if (!saved.ok) warn(`[${PLUGIN_ID}] 配置仅内存生效（落盘失败：${saved.error ?? 'unknown'}）`)
@@ -410,14 +584,117 @@ export function createAdapter(ctx, rawConfig, log) {
     }
   }
 
-  if (caps.webServerRoute) {
+  const handleVersionRoute = async (req, res) => {
     try {
-      const webServer = readOptionalService(ctx, 'webServer')
-      if (!webServer || typeof webServer.register !== 'function') throw new Error('webServer service unavailable')
-      push(
+      if (!allowLocalRequest(ctx, req, res)) return
+      const method = String(req?.method ?? 'GET').toUpperCase()
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(res, 405, { ok: false, error: `method not allowed: ${method}` })
+        return
+      }
+      const rawUrl = String(req?.url ?? '')
+      const force = /[?&]force=(?:1|true)(?:&|$)/i.test(rawUrl)
+      const info = await updater.checkForUpdate({ force })
+      sendJson(res, 200, info, { headOnly: method === 'HEAD' })
+    } catch (e) {
+      error(`[${PLUGIN_ID}] version route failed: ${e?.message}`)
+      try {
+        sendJson(res, 500, { ok: false, error: e?.message ?? 'internal error' })
+      } catch { /* noop */ }
+    }
+  }
+
+  const handleUpdateRoute = async (req, res) => {
+    try {
+      const method = String(req?.method ?? 'POST').toUpperCase()
+      if (!allowLocalRequest(ctx, req, res, { checkContentType: method === 'POST' })) return
+      if (method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: `method not allowed: ${method}` })
+        return
+      }
+      const result = await updater.performUpdate()
+      const { scheduleReload, statusCode, ...payload } = result
+      sendJson(res, statusCode || 200, payload)
+      if (typeof scheduleReload === 'function') scheduleReload()
+    } catch (e) {
+      error(`[${PLUGIN_ID}] update route failed: ${e?.message}`)
+      try {
+        sendJson(res, 500, { ok: false, error: e?.message ?? 'internal error' })
+      } catch { /* noop */ }
+    }
+  }
+
+  const registerWebRoutes = (webServer, targetDisposers) => {
+    if (!webServer || typeof webServer.register !== 'function') {
+      throw new Error('webServer service unavailable')
+    }
+    const routeDisposers = []
+    const releaseRoutes = () => {
+      while (routeDisposers.length > 0) {
+        const d = routeDisposers.pop()
+        try { d() } catch { /* noop */ }
+      }
+    }
+    const track = (raw, label) => {
+      const fn = normalizeDispose(raw)
+      routeDisposers.push(fn)
+      return label
+    }
+    try {
+      track(
         webServer.register({ kind: 'exact', path: CONFIG_ROUTE, handler: handleConfigRoute }),
         'webServer.register',
       )
+      track(
+        webServer.register({ kind: 'exact', path: VERSION_ROUTE, handler: handleVersionRoute }),
+        'webServer.register(version)',
+      )
+      track(
+        webServer.register({ kind: 'exact', path: UPDATE_ROUTE, handler: handleUpdateRoute }),
+        'webServer.register(version/update)',
+      )
+    } catch (e) {
+      releaseRoutes()
+      throw e
+    }
+    if (Array.isArray(targetDisposers)) targetDisposers.push(releaseRoutes)
+    return releaseRoutes
+  }
+
+  if (typeof ctx?.inject === 'function') {
+    try {
+      let activeWebRoutesDispose = null
+      disposers.push(() => {
+        try { activeWebRoutesDispose?.() } catch { /* noop */ }
+        activeWebRoutesDispose = null
+      })
+      push(
+        ctx.inject(['webServer'], (scopedCtx) => {
+          try {
+            if (activeWebRoutesDispose) {
+              try { activeWebRoutesDispose() } catch { /* noop */ }
+              activeWebRoutesDispose = null
+            }
+            const webServer = readOptionalService(scopedCtx, 'webServer')
+            const releaseRoutes = registerWebRoutes(webServer, null)
+            if (typeof scopedCtx?.effect === 'function') {
+              scopedCtx.effect(() => releaseRoutes, `${PLUGIN_ID}: webServer routes`)
+            } else {
+              activeWebRoutesDispose = releaseRoutes
+            }
+          } catch (e) {
+            warn(`[${PLUGIN_ID}] config route registration failed (panel saves stay in memory): ${e?.message}`)
+          }
+        }),
+        'ctx.inject(webServer)',
+      )
+    } catch (e) {
+      warn(`[${PLUGIN_ID}] webServer inject failed: ${e?.message}`)
+    }
+  } else if (caps.webServerRoute) {
+    try {
+      const webServer = readOptionalService(ctx, 'webServer')
+      registerWebRoutes(webServer, disposers)
     } catch (e) {
       warn(`[${PLUGIN_ID}] config route registration failed (panel saves stay in memory): ${e?.message}`)
     }
@@ -434,7 +711,10 @@ export function createAdapter(ctx, rawConfig, log) {
     runtime,
     applyPatch,
     snapshot,
+    updater,
     handleConfigRoute,
+    handleVersionRoute,
+    handleUpdateRoute,
     disposers,
     /** 把 dispose 挂到 cordis 生命周期上。宿主无 effect 时退到 'dispose' 事件；两者都没有则保持手动释放。 */
     mount(owner) {

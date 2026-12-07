@@ -1,5 +1,5 @@
 /**
- * 三道同步闸门的纯判定函数。
+ * 五道同步闸门（A–E）的纯判定函数。
  *
  * 输入：{ state, exec, config, toolsets, skipUnknownTool }
  * 输出：undefined（放行）或 string（拦截理由）
@@ -13,6 +13,7 @@ import {
   parseArgs,
   extractTargetPaths,
   isCodeFile,
+  isTempScriptPath,
   basenameOf,
   normalizePath,
 } from './classify.js'
@@ -31,13 +32,45 @@ export function evaluateGate({ state, exec, config, toolsets, skipUnknownTool = 
   if (skipUnknownTool) return undefined
 
   if (exec.name === PLAN_TOOL || toolsets.readonly.has(exec.name)) return undefined
+
+  const gates = config?.gates ?? {}
+
+  // 闸门 E：改码后连续验证命令超限熔断，防无休止单步串行验证或靠零碎改写绕过上限
+  if (toolsets.shell?.has(exec.name)) {
+    if (gates.e !== false && state.hasMutatedCode) {
+      const verifyLimit = config?.maxPostEditVerifySteps ?? 2
+      const totalLimit = config?.maxTotalPostEditVerifySteps ?? 3
+      const hitBatch = verifyLimit > 0 && state.postEditVerifySteps >= verifyLimit
+      const hitTotal = totalLimit > 0 && state.totalPostEditVerifySteps >= totalLimit
+      if (hitBatch || hitTotal) {
+        return [
+          `[plan-and-pace-guard] 验证循环熔断：改码后本轮已连续执行 ${state.postEditVerifySteps}/${verifyLimit} 次验证命令，本阶段累计 ${state.totalPostEditVerifySteps}/${totalLimit} 次。`,
+          hitTotal
+            ? `已达本阶段改码后验证总预算，请立即停止继续跑验证，直接基于现有实测结果收口汇报（若遇不可控平台限制如 Windows SIGTERM 请直接如实记录）。`
+            : `请立即停止重复验证，基于现有实测结果直接收口汇报（若遇不可控的平台/环境限制如 Windows SIGTERM 请直接如实记录）；仅当确有新代码缺陷需修复时，先修改项目代码后再跑单条合批验收。`,
+        ].join('\n')
+      }
+    }
+    return undefined
+  }
+
   if (!toolsets.mutate.has(exec.name)) return undefined
 
   const args = parseArgs(exec.arguments)
   const codeTargets = extractTargetPaths(args, exec.name).filter(isCodeFile)
   if (codeTargets.length === 0) return undefined
 
-  const gates = config?.gates ?? {}
+  // 闸门 D：禁止在 Temp 目录先写临时测试/探针脚本再另起一轮执行
+  if (gates.d !== false) {
+    const tempTarget = codeTargets.find(isTempScriptPath)
+    if (tempTarget) {
+      state.tempScriptBlockedCount += 1
+      return [
+        `[plan-and-pace-guard] 禁止先写临时测试/探针脚本再另起一轮执行（${basenameOf(tempTarget)}）。`,
+        `请改用单条内联命令（如 node -e 或单条 pwsh 合批脚本）一次性完成探测或端到端验收并直接输出摘要。`,
+      ].join('\n')
+    }
+  }
 
   // 闸门 A：起手写代码前未定盘，最多拦一次
   if (gates.a !== false && !state.planned && !state.planGateFired) {
@@ -53,7 +86,10 @@ export function evaluateGate({ state, exec, config, toolsets, skipUnknownTool = 
     const nextFiles = new Set(state.codeFilesTouched)
     for (const t of codeTargets) nextFiles.add(t)
     const outsideAnyPlan = codeTargets.some(
-      (t) => !state.planned || state.plannedFiles.size === 0 || !state.plannedFiles.has(t),
+      (t) =>
+        !state.planned ||
+        state.plannedFiles.size === 0 ||
+        (!state.plannedFiles.has(t) && !state.readFiles.has(t)),
     )
     if (outsideAnyPlan && nextFiles.size >= SCRIPT_GATE_THRESHOLD && !state.c5GateFired) {
       state.c5GateFired = true
@@ -81,7 +117,7 @@ export function evaluateGate({ state, exec, config, toolsets, skipUnknownTool = 
   return undefined
 }
 
-/** 计划回调：记录计划、把 filesToModify 归一化入库，并重置该阶段写计数。 */
+/** 计划回调：记录计划、把 filesToModify 归一化入库，并重置本阶段写计数与验证计数（含本阶段累计验证预算）。 */
 export function applyPlan(state, args) {
   if (!state) return
   state.planned = true
@@ -92,4 +128,7 @@ export function applyPlan(state, args) {
   }
   state.codeWriteCounts.clear()
   state.codeWriteWarnedFiles.clear()
+  state.hasMutatedCode = false
+  state.postEditVerifySteps = 0
+  state.totalPostEditVerifySteps = 0
 }

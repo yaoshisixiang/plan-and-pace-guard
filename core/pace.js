@@ -11,6 +11,7 @@ import {
   parseArgs,
   extractTargetPaths,
   isCodeFile,
+  isTempScriptPath,
   basenameOf,
   extractText,
   isCommandFailed,
@@ -41,6 +42,9 @@ export function detectDrift({ state, exec, result, config, toolsets, envNoiseRe 
 
   if (toolsets.readonly.has(toolName)) {
     const targets = extractTargetPaths(args, toolName)
+    for (const t of targets) {
+      if (t) state.readFiles.add(t)
+    }
     const target = targets[0] || ''
     if (target && text.length < microWindow) {
       if (target === state.lastReadFile) {
@@ -70,6 +74,12 @@ export function detectDrift({ state, exec, result, config, toolsets, envNoiseRe 
     // 被 guard 拒绝或执行失败的写入不计入成功修改统计
     if (result?.isError !== true) {
       const codeTargets = extractTargetPaths(args, toolName).filter(isCodeFile)
+      const projectCodeTargets = codeTargets.filter((t) => !isTempScriptPath(t))
+      if (projectCodeTargets.length > 0) {
+        state.hasMutatedCode = true
+        state.postEditVerifySteps = 0
+        state.preEditShellSteps = 0
+      }
       for (const target of codeTargets) {
         state.codeFilesTouched.add(target)
         const count = (state.codeWriteCounts.get(target) || 0) + 1
@@ -122,6 +132,39 @@ export function detectDrift({ state, exec, result, config, toolsets, envNoiseRe 
         state.codeWriteWarnedFiles.clear()
       } else if (state.wrfPhase === 'wrote') {
         state.wrfPhase = 'idle'
+      }
+    }
+
+    if (!state.hasMutatedCode) {
+      state.preEditShellSteps += 1
+      if (!found && state.preEditShellSteps >= 3 && state.stepCounter >= state.cooldownUntilStep) {
+        state.cooldownUntilStep = state.stepCounter + cooldown
+        found = {
+          summary: '改码前连续串行 Shell 探针过多',
+          body: `[节奏纠偏] 改码前已连续执行 ${state.preEditShellSteps} 次 Shell 探针。请停止零散试探：把剩余源码与配置/数据文件一次性并发 read 齐，或将剩余探针合并为单条命令后直接进入并发改码。`,
+        }
+      }
+    } else {
+      state.postEditVerifySteps += 1
+      state.totalPostEditVerifySteps += 1
+      const verifyLimit = config?.maxPostEditVerifySteps ?? 2
+      const totalLimit = config?.maxTotalPostEditVerifySteps ?? 3
+      if (!found && config?.gates?.e !== false) {
+        const hitBatch = verifyLimit > 0 && state.postEditVerifySteps >= verifyLimit
+        const hitTotal = totalLimit > 0 && state.totalPostEditVerifySteps >= totalLimit
+        const nearBatch = verifyLimit > 0 && state.postEditVerifySteps === verifyLimit - 1
+        const nearTotal = totalLimit > 0 && state.totalPostEditVerifySteps === totalLimit - 1
+        if (hitBatch || hitTotal) {
+          found = {
+            summary: '已达到改码后验证步数上限',
+            body: `[节奏纠偏] 改码后本轮已执行 ${state.postEditVerifySteps}/${verifyLimit} 次验证命令（本阶段累计 ${state.totalPostEditVerifySteps}/${totalLimit} 次）。下一次验证命令将被硬拦截；请立即基于已有实测结果收口汇报${hitTotal ? '。' : '，或先真正修改项目代码修复新根因。'}`,
+          }
+        } else if (nearBatch || nearTotal) {
+          found = {
+            summary: '即将达到改码后验证步数上限',
+            body: `[节奏纠偏] 改码后本轮已执行 ${state.postEditVerifySteps}/${verifyLimit} 次验证命令（本阶段累计 ${state.totalPostEditVerifySteps}/${totalLimit} 次，仅剩 1 次机会）。请把剩余所有检查合并为单条合批命令一次测完；若仅剩不可控环境/平台限制请直接记录并收口。`,
+          }
+        }
       }
     }
   }

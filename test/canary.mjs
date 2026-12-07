@@ -12,6 +12,7 @@
  */
 
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -51,7 +52,7 @@ async function assert(id, fn) {
 }
 
 // —— 被切断的宿主替身：所有调用都被计数，dispose 后必须归零 ——
-function createHost() {
+function createHost(dataDir) {
   const registered = new Map()
   const guards = []
   const postListeners = []
@@ -60,6 +61,7 @@ function createHost() {
   const warnings = []
 
   const ctx = {
+    pluginDataDir: dataDir,
     effect(fn) {
       const d = fn()
       const release = typeof d === 'function' ? d : () => {}
@@ -173,7 +175,7 @@ async function runPost(host, exec, result) {
   return next()
 }
 
-async function main() {
+async function main(dataDir) {
   // —— C01 运行时解析 ——
   let Context = null
   await assert('C01', async () => {
@@ -191,11 +193,12 @@ async function main() {
   await assert('C02', async () => {
     if (!Array.isArray(plugin.inject)) throw new Error('inject is not an array')
     if (!plugin.inject.includes('tools')) throw new Error('inject missing tools')
-    if (!plugin.inject.includes('systemPrompt')) throw new Error('inject missing systemPrompt')
+    if (plugin.inject.includes('systemPrompt')) throw new Error('inject should not hard-require systemPrompt')
     return `inject = [${plugin.inject.join(', ')}]`
   })
 
-  const host = createHost()
+  const prevFetch = globalThis.fetch
+  const host = createHost(dataDir)
   hostCalls = host.calls
 
   let applyThrew = null
@@ -277,8 +280,8 @@ async function main() {
     })()
     const notice = hit.additionalContexts?.[0]
     if (!notice) throw new Error('notice missing')
-    if (notice.id !== undefined && typeof notice.id !== 'string') throw new Error('notice.id is not a string')
-    return typeof notice.id === 'string' ? `id is string (${notice.id.length} chars)` : 'id absent (host fallback allowed)'
+    if (typeof notice.id !== 'string' || notice.id.length < 16) throw new Error(`notice.id invalid: ${notice.id}`)
+    return `id is string (${notice.id.length} chars)`
   })
 
   await assert('C11', async () => {
@@ -323,12 +326,19 @@ async function main() {
     if (host.guards.length !== 0) throw new Error(`${host.guards.length} guards leaked`)
     if (host.sections.length !== 0) throw new Error(`${host.sections.length} sections leaked`)
     if (host.postListeners.length !== 0) throw new Error(`${host.postListeners.length} post listeners leaked`)
-    return 'register/guard/section/post-execute all released'
+    if (globalThis.fetch !== prevFetch) throw new Error('globalThis.fetch was not restored after dispose')
+    return 'register/guard/section/post-execute/fetch all released'
   })
 
   await assert('C14', async () => {
+    const brokenDisposers = []
     const broken = {
-      effect: (fn) => { fn(); return () => {} },
+      pluginDataDir: dataDir,
+      effect: (fn) => {
+        const d = fn()
+        if (typeof d === 'function') brokenDisposers.push(d)
+        return () => {}
+      },
       tools: {
         register() { throw new TypeError('output contract tightened') },
         get() { throw new Error('get exploded') },
@@ -339,9 +349,18 @@ async function main() {
       },
       on() { throw new Error('event bus exploded') },
     }
-    plugin.apply(broken, {})
-    plugin.apply({}, {})
-    plugin.apply(undefined, undefined)
+    try {
+      plugin.apply(broken, {})
+      plugin.apply({}, {})
+      plugin.apply(undefined, undefined)
+    } finally {
+      while (brokenDisposers.length > 0) {
+        try { brokenDisposers.pop()() } catch { /* noop */ }
+      }
+      if (globalThis.fetch !== prevFetch) {
+        globalThis.fetch = prevFetch
+      }
+    }
     return 'apply survived 3 hostile hosts'
   })
 
@@ -372,10 +391,13 @@ function writeReport() {
   } catch { /* 报告写不出不影响判定 */ }
 }
 
+const canaryDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ppg-canary-'))
 try {
-  await main()
+  await main(canaryDataDir)
 } catch (e) {
   record('FATAL', false, e?.message ?? String(e))
+} finally {
+  try { fs.rmSync(canaryDataDir, { recursive: true, force: true, maxRetries: 3 }) } catch { /* noop */ }
 }
 
 clearTimeout(watchdog)
