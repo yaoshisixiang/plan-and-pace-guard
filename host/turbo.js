@@ -64,7 +64,8 @@ export function createTurboRuntime({ ctx, config = {}, logger, dataDir } = {}) {
   const disposers = []
   let mounted = false
   let fetchPatched = false
-  let originalFetch = null
+  let deactivate = null
+  let restoreFetch = null
   let patchedFetch = null
 
   const logPath = dataDir ? path.join(dataDir, 'turbo.log') : null
@@ -82,10 +83,12 @@ export function createTurboRuntime({ ctx, config = {}, logger, dataDir } = {}) {
 
   function installFetchHook() {
     if (fetchPatched || typeof globalThis.fetch !== 'function') return
-    originalFetch = globalThis.fetch
-    patchedFetch = async function turboFetch(input, init) {
-      if (!tracker.getConfig().enabled) {
-        return originalFetch.call(this, input, init)
+    const downstream = globalThis.fetch
+    let active = true
+    deactivate = () => { active = false }
+    const hookFn = async function turboFetch(input, init) {
+      if (!active || !tracker.getConfig().enabled) {
+        return downstream.call(this, input, init)
       }
       const urlStr = typeof input === 'string' ? input : input?.url || String(input || '')
       const hostPath = safeHostPath(urlStr)
@@ -104,14 +107,14 @@ export function createTurboRuntime({ ctx, config = {}, logger, dataDir } = {}) {
         if (watched && tracker.getConfig().debugLog) {
           writeLog(`[diag] host=${hostPath || '?'} hasStore=false method=${method} bodyType=${bodyType} skip=fetchSkippedNoStore`)
         }
-        return originalFetch.call(this, input, init)
+        return downstream.call(this, input, init)
       }
       if (method !== 'POST') {
         tracker.recordFetchDiag('fetchSkippedNotPost', hostPath)
         if (watched && tracker.getConfig().debugLog) {
           writeLog(`[diag] host=${hostPath || '?'} hasStore=true method=${method} bodyType=${bodyType} skip=fetchSkippedNotPost`)
         }
-        return originalFetch.call(this, input, init)
+        return downstream.call(this, input, init)
       }
       const rawBodyStr = decodeBody(init?.body)
       if (rawBodyStr === null) {
@@ -119,7 +122,7 @@ export function createTurboRuntime({ ctx, config = {}, logger, dataDir } = {}) {
         if (watched && tracker.getConfig().debugLog) {
           writeLog(`[diag] host=${hostPath || '?'} hasStore=true method=${method} bodyType=${bodyType} skip=fetchSkippedBodyType`)
         }
-        return originalFetch.call(this, input, init)
+        return downstream.call(this, input, init)
       }
 
       const protocol = detectProtocol(urlStr, tracker.getConfig().whitelistHosts)
@@ -128,7 +131,7 @@ export function createTurboRuntime({ ctx, config = {}, logger, dataDir } = {}) {
         if (watched && tracker.getConfig().debugLog) {
           writeLog(`[diag] host=${hostPath || '?'} hasStore=true method=${method} bodyType=${bodyType} skip=fetchSkippedHost`)
         }
-        return originalFetch.call(this, input, init)
+        return downstream.call(this, input, init)
       }
 
       let parsedBody
@@ -139,7 +142,7 @@ export function createTurboRuntime({ ctx, config = {}, logger, dataDir } = {}) {
         if (watched && tracker.getConfig().debugLog) {
           writeLog(`[diag] host=${hostPath || '?'} hasStore=true method=${method} bodyType=${bodyType} skip=jsonParseError`)
         }
-        return originalFetch.call(this, input, init)
+        return downstream.call(this, input, init)
       }
 
       const hasTools = Array.isArray(parsedBody?.tools) && parsedBody.tools.length > 0
@@ -162,7 +165,7 @@ export function createTurboRuntime({ ctx, config = {}, logger, dataDir } = {}) {
             : false
           writeLog(`[diag] host=${hostPath || '?'} hasStore=true method=${method} bodyType=${bodyType} skip=fetchSkippedNoOp reason=${verdict.reason} tools=${toolsCount} hasPlan=${hasPlan}`)
         }
-        return originalFetch.call(this, input, init)
+        return downstream.call(this, input, init)
       }
 
       if (verdict.reason === 'openai-force-plan' || verdict.reason === 'anthropic-force-plan') {
@@ -178,7 +181,7 @@ export function createTurboRuntime({ ctx, config = {}, logger, dataDir } = {}) {
         body: JSON.stringify(verdict.body),
       }
 
-      const res = await originalFetch.call(this, input, rewrittenInit)
+      const res = await downstream.call(this, input, rewrittenInit)
       if (res.status === 400) {
         let errSnippet = ''
         try {
@@ -186,24 +189,30 @@ export function createTurboRuntime({ ctx, config = {}, logger, dataDir } = {}) {
         } catch { /* noop */ }
         tracker.recordFallback(`HTTP 400 (${verdict.reason}): ${errSnippet}`)
         writeLog(`[fallback] ${verdict.reason} -> HTTP 400, retrying original body`)
-        return originalFetch.call(this, input, init)
+        return downstream.call(this, input, init)
       }
 
       writeLog(`[rewrite] ${verdict.reason} status=${res.status}`)
       return res
     }
 
-    globalThis.fetch = patchedFetch
+    patchedFetch = hookFn
+    restoreFetch = () => {
+      if (globalThis.fetch === hookFn) {
+        globalThis.fetch = downstream
+      }
+    }
+    globalThis.fetch = hookFn
     fetchPatched = true
   }
 
   function uninstallFetchHook() {
-    if (fetchPatched && globalThis.fetch === patchedFetch && originalFetch) {
-      globalThis.fetch = originalFetch
-    }
+    deactivate?.()
+    restoreFetch?.()
     fetchPatched = false
     patchedFetch = null
-    originalFetch = null
+    deactivate = null
+    restoreFetch = null
   }
 
   function mount(hostCtx = ctx) {
