@@ -33,6 +33,7 @@ const CAPSULE_SFX_STORAGE_KEY = 'ppg:capsule-sfx'
 const CAPSULE_COMMIT_DEBOUNCE_MS = 180
 const CAPSULE_COMBO_RESET_MS = 1500
 const CAPSULE_VIGNETTE_MS = 2350
+const CAPSULE_VIGNETTE_LIFT_PX = 66
 const CAPSULE_PENTATONIC_RATIOS = [1, 1.122, 1.26, 1.498, 1.682, 2]
 
 const PROFILE_STOPS = [
@@ -4328,7 +4329,7 @@ function createProfileCapsule(React, ReactDOM) {
         ? Math.max(32, Math.min(winW - 32, rect.left + rect.width * ((toIdx + 0.5) / 3)))
         : 100
       const vigBottom = rect
-        ? Math.max(12, winH - rect.top + 8)
+        ? Math.max(12, winH - rect.top + 2)
         : 56
       setVignette((prev) => ({
         tick: (prev?.tick || 0) + 1,
@@ -4391,7 +4392,11 @@ function createProfileCapsule(React, ReactDOM) {
       ? magneticThumbPct(dragRatio)
       : activeIdx * 100
 
+    // 档位小动画播放期间让出胶囊正上方的空间：遥测预览框暂时收起，动画直接落在所选档位上方；
+    // 拖拽中或说明被钉住时仍保留预览框（钉住时整体上抬，避免与动画重叠）。
+    const vignetteActive = vignette !== null
     const showPop = (hovered || focused || dragRatio !== null || helpPinned)
+      && (!vignetteActive || helpPinned || dragRatio !== null)
     const showHelp = showPop && (helpHover || helpFocused || helpPinned)
     useEffect(() => {
       if (showPop) {
@@ -4622,7 +4627,7 @@ function createProfileCapsule(React, ReactDOM) {
       'aria-label': '档位遥测预览',
       className: 'ppg-capsule-pop ppg-capsule-pop-enter',
       'data-ppg-surface': surface,
-      style: { left: `${popPos.left}px`, bottom: `${popPos.bottom}px` },
+      style: { left: `${popPos.left}px`, bottom: `${popPos.bottom + (vignetteActive ? CAPSULE_VIGNETTE_LIFT_PX : 0)}px` },
       onMouseEnter: onPointerEnterWrap,
       onMouseLeave: onPointerLeaveWrap,
       onPointerDown: (ev) => ev.stopPropagation(),
