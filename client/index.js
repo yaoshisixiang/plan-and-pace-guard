@@ -3523,7 +3523,7 @@ function createPanel(React) {
         // —— 版本与一键更新轨道 ——
         h('div', { key: 'ver', className: 'ppg-version-rail' }, [
           h('div', { key: 'vi', className: 'ppg-version-info' }, [
-            h('span', { key: 'cur', className: 'ppg-tag' }, `VER v${versionState?.runningVersion || pluginVersion || '1.3.0'}`),
+            h('span', { key: 'cur', className: 'ppg-tag' }, `VER v${versionState?.runningVersion || pluginVersion || '1.3.1'}`),
             h('span', {
               key: 'st',
               className: versionSummary.tone === 'teal'
