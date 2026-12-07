@@ -14,6 +14,7 @@ import fs from 'node:fs'
 import { probeCaps, createLogger, readOptionalService } from './caps.js'
 import { mergeConfig, validateConfigPatch, DEFAULT_CONFIG } from '../core/config.js'
 import { loadConfigFile, saveConfigFile, PLUGIN_ID } from './store.js'
+import { createTurboRuntime } from './turbo.js'
 import { createStateStore } from '../core/state.js'
 import {
   buildToolsets,
@@ -120,9 +121,16 @@ export function createAdapter(ctx, rawConfig, log) {
   }
   rebuilt()
 
+  const turbo = createTurboRuntime({ ctx, config: runtime.config.turbo, logger, dataDir })
+  turbo.mount(ctx)
+  disposers.push(() => {
+    try { turbo.dispose() } catch { /* noop */ }
+  })
+
   const applyPatch = (patch) => {
     runtime.config = mergeConfig(DEFAULT_CONFIG, rawConfig, persisted.config, patch)
     rebuilt()
+    turbo.updateConfig(runtime.config.turbo)
     return runtime.config
   }
 
@@ -171,6 +179,8 @@ export function createAdapter(ctx, rawConfig, log) {
       try {
         const state = stateFor(exec)
         if (state) applyPlan(state, args)
+        const sKey = exec?.sessionId ?? exec?.conversationId ?? exec?.session?.id ?? exec?.agentId
+        if (sKey) turbo.markPlanSubmitted(sKey)
       } catch (e) {
         warn(`[plan-and-pace-guard] plan recording failed: ${e?.message}`)
       }
@@ -312,6 +322,7 @@ export function createAdapter(ctx, rawConfig, log) {
       httpRoute: Boolean(caps.webServerRoute),
     },
     skill: { name: RIGOROUS_REVIEW_SKILL, path: RIGOROUS_REVIEW_SKILL_PATH },
+    turbo: turbo.getDiag(),
   })
 
   const readBody = (req) => new Promise((resolve, reject) => {

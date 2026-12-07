@@ -14,6 +14,16 @@ const DEFAULTS = {
   gates: { a: true, b: true, c: true },
   toolsets: { extraMutate: [], extraShell: [], extraReadonly: [] },
   envNoisePatterns: [],
+  turbo: {
+    enabled: true,
+    forcePlanMode: 'after-read',
+    forcePlanAfterSteps: 1,
+    forcePlanEffort: 'low',
+    periodicAnchorEveryN: 6,
+    reviewAnchorEveryN: 4,
+    whitelistHosts: ['api.commandcode.ai', 'api.deepseek.com'],
+    debugLog: false,
+  },
 }
 
 /**
@@ -45,6 +55,14 @@ export function resolveConfig(raw) {
   const cfg = raw && typeof raw === 'object' ? raw : {}
   const gates = cfg.gates && typeof cfg.gates === 'object' ? cfg.gates : {}
   const ts = cfg.toolsets && typeof cfg.toolsets === 'object' ? cfg.toolsets : {}
+  const turbo = cfg.turbo && typeof cfg.turbo === 'object' ? cfg.turbo : {}
+  const turboMode = turbo.forcePlanMode === 'after-read' || turbo.forcePlanMode === 'first-step' || turbo.forcePlanMode === 'off'
+    ? turbo.forcePlanMode
+    : DEFAULTS.turbo.forcePlanMode
+  const turboEffort = turbo.forcePlanEffort === 'keep' || turbo.forcePlanEffort === 'low'
+    ? turbo.forcePlanEffort
+    : DEFAULTS.turbo.forcePlanEffort
+  const turboHosts = strList(turbo.whitelistHosts)
   return {
     guidance: bool(cfg.guidance, DEFAULTS.guidance),
     sectionOrder: num(cfg.sectionOrder, DEFAULTS.sectionOrder),
@@ -64,6 +82,16 @@ export function resolveConfig(raw) {
       extraReadonly: strList(ts.extraReadonly),
     },
     envNoisePatterns: strList(cfg.envNoisePatterns),
+    turbo: {
+      enabled: bool(turbo.enabled, DEFAULTS.turbo.enabled),
+      forcePlanMode: turboMode,
+      forcePlanAfterSteps: Math.max(0, Math.floor(num(turbo.forcePlanAfterSteps, DEFAULTS.turbo.forcePlanAfterSteps))),
+      forcePlanEffort: turboEffort,
+      periodicAnchorEveryN: Math.max(0, Math.floor(num(turbo.periodicAnchorEveryN, DEFAULTS.turbo.periodicAnchorEveryN))),
+      reviewAnchorEveryN: Math.max(0, Math.floor(num(turbo.reviewAnchorEveryN, DEFAULTS.turbo.reviewAnchorEveryN))),
+      whitelistHosts: turboHosts.length > 0 ? turboHosts : [...DEFAULTS.turbo.whitelistHosts],
+      debugLog: bool(turbo.debugLog, DEFAULTS.turbo.debugLog),
+    },
   }
 }
 
@@ -72,7 +100,7 @@ function shallowMerge(base, patch) {
   const out = { ...base }
   if (!patch || typeof patch !== 'object') return out
   for (const key of Object.keys(DEFAULTS)) {
-    if (key === 'gates' || key === 'toolsets') continue
+    if (key === 'gates' || key === 'toolsets' || key === 'turbo') continue
     if (patch[key] !== undefined) out[key] = patch[key]
   }
   if (patch.gates && typeof patch.gates === 'object') {
@@ -80,6 +108,9 @@ function shallowMerge(base, patch) {
   }
   if (patch.toolsets && typeof patch.toolsets === 'object') {
     out.toolsets = { ...base.toolsets, ...patch.toolsets }
+  }
+  if (patch.turbo && typeof patch.turbo === 'object') {
+    out.turbo = { ...base.turbo, ...patch.turbo }
   }
   return out
 }
@@ -92,7 +123,12 @@ function shallowMerge(base, patch) {
  * @returns {object} 归一化后的完整配置
  */
 export function mergeConfig(...layers) {
-  let merged = { ...DEFAULTS, gates: { ...DEFAULTS.gates }, toolsets: { ...DEFAULTS.toolsets } }
+  let merged = {
+    ...DEFAULTS,
+    gates: { ...DEFAULTS.gates },
+    toolsets: { ...DEFAULTS.toolsets },
+    turbo: { ...DEFAULTS.turbo, whitelistHosts: [...DEFAULTS.turbo.whitelistHosts] },
+  }
   for (const layer of layers) merged = shallowMerge(merged, layer)
   return resolveConfig(merged)
 }
@@ -179,6 +215,53 @@ export function validateConfigPatch(raw) {
         }
       }
       if (regexOk) cleaned.envNoisePatterns = patterns
+    }
+  }
+
+  if (patch.turbo !== undefined) {
+    if (!patch.turbo || typeof patch.turbo !== 'object') {
+      errors.push('turbo 必须是对象')
+    } else {
+      const t = {}
+      if (patch.turbo.enabled !== undefined) {
+        if (typeof patch.turbo.enabled !== 'boolean') errors.push('turbo.enabled 必须是布尔值')
+        else t.enabled = patch.turbo.enabled
+      }
+      if (patch.turbo.debugLog !== undefined) {
+        if (typeof patch.turbo.debugLog !== 'boolean') errors.push('turbo.debugLog 必须是布尔值')
+        else t.debugLog = patch.turbo.debugLog
+      }
+      if (patch.turbo.forcePlanMode !== undefined) {
+        if (patch.turbo.forcePlanMode !== 'after-read' && patch.turbo.forcePlanMode !== 'first-step' && patch.turbo.forcePlanMode !== 'off') {
+          errors.push('turbo.forcePlanMode 必须是 after-read / first-step / off')
+        } else {
+          t.forcePlanMode = patch.turbo.forcePlanMode
+        }
+      }
+      if (patch.turbo.forcePlanEffort !== undefined) {
+        if (patch.turbo.forcePlanEffort !== 'low' && patch.turbo.forcePlanEffort !== 'keep') {
+          errors.push('turbo.forcePlanEffort 必须是 low / keep')
+        } else {
+          t.forcePlanEffort = patch.turbo.forcePlanEffort
+        }
+      }
+      for (const nKey of ['forcePlanAfterSteps', 'periodicAnchorEveryN', 'reviewAnchorEveryN']) {
+        const val = patch.turbo[nKey]
+        if (val === undefined) continue
+        if (typeof val !== 'number' || !Number.isInteger(val) || val < 0 || val > 50) {
+          errors.push(`turbo.${nKey} 必须是 0–50 的整数`)
+        } else {
+          t[nKey] = val
+        }
+      }
+      if (patch.turbo.whitelistHosts !== undefined) {
+        if (!Array.isArray(patch.turbo.whitelistHosts) || patch.turbo.whitelistHosts.some((x) => typeof x !== 'string')) {
+          errors.push('turbo.whitelistHosts 必须是字符串数组')
+        } else {
+          t.whitelistHosts = Array.from(new Set(patch.turbo.whitelistHosts.map((x) => x.trim().toLowerCase()).filter(Boolean)))
+        }
+      }
+      if (Object.keys(t).length > 0) cleaned.turbo = t
     }
   }
 

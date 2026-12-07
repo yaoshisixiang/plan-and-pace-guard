@@ -429,7 +429,7 @@ await check('GET 返回 config/defaults/missing/version 与内嵌技能信息', 
   assert.equal(body.ok, true)
   assert.equal(body.config.maxScriptWrites, 4)
   assert.equal(body.defaults.maxScriptWrites, 4)
-  assert.equal(body.version, '1.1.0')
+  assert.equal(body.version, '1.2.0')
   assert.ok(Array.isArray(body.missing))
   assert.equal(body.skill.name, 'rigorous-review')
   assert.equal(body.capabilities.httpRoute, true)
@@ -707,6 +707,47 @@ await check('client/index.js 不写死颜色：只用 DSH 主题变量 + 等宽�
   assert.ok(src.includes('tabular-nums'), '数字要等宽对齐')
 })
 
+
+await check('v1.2.0 Turbo 核心与宿主集成：工作量门控、只读审查锚点、浅拷贝与 dispose 干净回收 fetch', async () => {
+  const { assessWorkloadForForcePlan, isReadOnlyReviewContext, rewritePayload, DEFAULT_REVIEW_ANCHOR_TEXT } = await import('./core/turbo-rewriter.js')
+  const { createTurboRuntime, TURBO_DIAG_ROUTE } = await import('./host/turbo.js')
+
+  assert.equal(assessWorkloadForForcePlan([
+    { role: 'user', content: 'list plugins' },
+    { role: 'assistant', content: null, tool_calls: [{ function: { name: 'plugin_manager' } }] },
+  ]).shouldForce, false)
+
+  const raw = {
+    reasoning_effort: 'high',
+    tools: [{ type: 'function', function: { name: 'read_file' } }, { type: 'function', function: { name: 'submit_plan' } }],
+    messages: [{ role: 'user', content: '修复 runner.mjs 竞态缺陷' }],
+  }
+  const rw = rewritePayload('openai-completions', raw, { forcePlan: true, forcePlanEffort: 'low' })
+  assert.equal(rw.modified, true)
+  assert.equal(raw.messages.length, 1)
+  assert.equal(raw.tool_choice, undefined)
+
+  assert.equal(isReadOnlyReviewContext([{ role: 'user', content: '只读审查' }], raw.tools), true)
+  const revAnchor = rewritePayload('openai-completions', raw, { midSystemAnchor: true, reviewMode: true })
+  assert.equal(revAnchor.body.messages.at(-1).content, DEFAULT_REVIEW_ANCHOR_TEXT)
+
+  const origFetch = globalThis.fetch
+  const listeners = {}
+  const routes = []
+  const fakeCtx = {
+    on(ev, fn) { (listeners[ev] ||= []).push(fn); return () => {} },
+    get(name) {
+      if (name === 'webServer') return { register: (r) => { routes.push(r); return () => {} } }
+      return undefined
+    },
+  }
+  const rt = createTurboRuntime({ ctx: fakeCtx, config: { enabled: true } })
+  rt.mount(fakeCtx)
+  assert.notEqual(globalThis.fetch, origFetch)
+  assert.ok(routes.some((r) => r.path === TURBO_DIAG_ROUTE))
+  rt.dispose()
+  assert.equal(globalThis.fetch, origFetch)
+})
 
 console.log(failures.length === 0 ? '\nALL PASS' : `\n${failures.length} FAILED:\n` + failures.join('\n'))
 process.exit(failures.length === 0 ? 0 : 1)
