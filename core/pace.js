@@ -15,6 +15,7 @@ import {
   basenameOf,
   extractText,
   isCommandFailed,
+  isGuardBlockResult,
   DEFAULT_ENV_NOISE_RE,
 } from './classify.js'
 
@@ -36,6 +37,9 @@ export function detectDrift({ state, exec, result, config, toolsets, envNoiseRe 
   const toolName = exec.name
   const args = parseArgs(exec.arguments)
   const text = extractText(result)
+
+  // 被本插件 guard 拦截的调用并未真正执行，不得累加步数、失败计数或验证计数
+  if (isGuardBlockResult(result, text)) return undefined
 
   state.stepCounter += 1
   let found
@@ -73,12 +77,16 @@ export function detectDrift({ state, exec, result, config, toolsets, envNoiseRe 
   if (toolsets.mutate.has(toolName)) {
     // 被 guard 拒绝或执行失败的写入不计入成功修改统计
     if (result?.isError !== true) {
-      const codeTargets = extractTargetPaths(args, toolName).filter(isCodeFile)
+      const allTargets = extractTargetPaths(args, toolName)
+      const codeTargets = allTargets.filter(isCodeFile)
       const projectCodeTargets = codeTargets.filter((t) => !isTempScriptPath(t))
       if (projectCodeTargets.length > 0) {
         state.hasMutatedCode = true
         state.postEditVerifySteps = 0
         state.preEditShellSteps = 0
+      } else if (state.hasMutatedCode && allTargets.some((t) => !isTempScriptPath(t))) {
+        // 改过代码后继续修改非临时配置/数据文件（如 .yaml/.json），刷新本轮验证计数
+        state.postEditVerifySteps = 0
       }
       for (const target of codeTargets) {
         state.codeFilesTouched.add(target)

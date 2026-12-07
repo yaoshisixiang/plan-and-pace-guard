@@ -155,3 +155,10 @@ export function isCommandFailed(result, text) {
   const m = /\[exit code:\s*(-?\d+)\]/.exec(typeof text === 'string' ? text : '')
   return m ? m[1] !== '0' : false
 }
+
+export function isGuardBlockResult(result, text) {
+  if (result?.isError !== true) return false
+  if (typeof text === 'string' && text.includes('[plan-and-pace-guard]')) return true
+  const errMsg = result?.error?.message
+  return typeof errMsg === 'string' && errMsg.includes('[plan-and-pace-guard]')
+}

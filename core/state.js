@@ -27,6 +27,22 @@ export function createState() {
   }
 }
 
+/** 回合结束时重置本轮节奏与验证预算，保留会话级计划与已读文件记忆。 */
+export function resetTurnState(state) {
+  if (!state) return
+  state.hasMutatedCode = false
+  state.postEditVerifySteps = 0
+  state.totalPostEditVerifySteps = 0
+  state.preEditShellSteps = 0
+  state.consecutiveCmdFailures = 0
+  state.codeWriteCounts.clear()
+  state.codeWriteWarnedFiles.clear()
+  state.wrfPhase = 'idle'
+  state.lastReadFile = ''
+  state.consecutiveMicroReads = 0
+  state.cooldownUntilStep = 0
+}
+
 /**
  * 状态存储：对象键走 WeakMap（agent / session 对象可回收），
  * 非对象键（sessionId、rootCallId、'singleton'）走 Map。

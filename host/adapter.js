@@ -18,7 +18,7 @@ import { mergeConfig, validateConfigPatch, getEffectiveConfig, DEFAULT_CONFIG } 
 import { loadConfigFile, saveConfigFile, PLUGIN_ID } from './store.js'
 import { createTurboRuntime } from './turbo.js'
 import { createUpdater } from './updater.js'
-import { createStateStore } from '../core/state.js'
+import { createStateStore, resetTurnState } from '../core/state.js'
 import {
   buildToolsets,
   buildEnvNoiseRe,
@@ -414,6 +414,24 @@ export function createAdapter(ctx, rawConfig, log) {
     }
   } else {
     warn('[plan-and-pace-guard] tools/post-execute missing; runtime drift correction disabled')
+  }
+
+  // —— 3.5 回合结束重置本轮节奏与验证预算，避免上一轮验证预算锁死下一轮用户新指令 ——
+  if (typeof ctx?.on === 'function') {
+    try {
+      push(ctx.on('agent/turn-stopping', (payload) => {
+        try {
+          const key = keyOf(payload)
+          if (key !== SINGLETON_KEY && store.has(key)) {
+            resetTurnState(store.get(key))
+          }
+        } catch (e) {
+          warn(`[plan-and-pace-guard] turn reset failed (ignored): ${e?.message}`)
+        }
+      }), 'agent/turn-stopping')
+    } catch (e) {
+      warn(`[plan-and-pace-guard] turn-stopping registration failed: ${e?.message}`)
+    }
   }
 
   // —— 4. 静态节奏引导（text 是闭包，改配置后文本立即跟着变）——

@@ -62,6 +62,7 @@ function createHarness(options = {}) {
   const guards = []
   const preListeners = []
   const postListeners = []
+  const turnStopListeners = []
   const sections = []
   const warnings = []
   const errors = []
@@ -111,8 +112,13 @@ function createHarness(options = {}) {
     on(event, fn) {
       if (event === 'tools/post-execute') postListeners.push(fn)
       else if (event === 'tools/pre-execute') preListeners.push(fn)
+      else if (event === 'agent/turn-stopping') turnStopListeners.push(fn)
       return () => {
-        const bucket = event === 'tools/post-execute' ? postListeners : preListeners
+        const bucket = event === 'tools/post-execute'
+          ? postListeners
+          : event === 'agent/turn-stopping'
+            ? turnStopListeners
+            : preListeners
         const i = bucket.indexOf(fn)
         if (i >= 0) bucket.splice(i, 1)
       }
@@ -174,7 +180,7 @@ function createHarness(options = {}) {
     return next()
   }
 
-  return { ctx, tools, sections, guards, postListeners, warnings, errors, routes, adapter, runGuard, runPost }
+  return { ctx, tools, sections, guards, postListeners, turnStopListeners, warnings, errors, routes, adapter, runGuard, runPost }
 }
 
 const h = createHarness()
@@ -2169,6 +2175,117 @@ await check('v1.3.8 审计收口回归：总闸enabled/顶层配置镜像/列表
     const locObj = JSON.parse(fs.readFileSync(path.join(here, 'locale', loc), 'utf8'))
     assert.ok(locObj?.meta?.title && locObj?.meta?.description && locObj?.meta?.detail, `locale/${loc} 必须包含 meta.title/description/detail`)
   }
+})
+
+await check('v1.3.9: guard-blocked post-execute不累加计数、改非代码配置刷新轮次、agent/turn-stopping重置验证预算', async () => {
+  const paceMod = await import(pathToFileURL(path.join(here, 'core', 'pace.js')).href)
+  const stateMod = await import(pathToFileURL(path.join(here, 'core', 'state.js')).href)
+  const classifyMod = await import(pathToFileURL(path.join(here, 'core', 'classify.js')).href)
+
+  const toolsets = classifyMod.buildToolsets({})
+
+  // 1) Guard 拦截合成的 isError 结果进入 detectDrift 时必须直接忽略
+  const st1 = stateMod.createState()
+  st1.hasMutatedCode = true
+  st1.postEditVerifySteps = 2
+  st1.totalPostEditVerifySteps = 3
+  st1.consecutiveCmdFailures = 1
+  st1.stepCounter = 5
+  const guardDeniedResult = {
+    isError: true,
+    content: [{ type: 'text', text: 'Error: [plan-and-pace-guard] 验证循环熔断：改码后本轮已连续执行 2/2 次验证命令' }],
+  }
+  const driftRes = paceMod.detectDrift({
+    state: st1,
+    exec: { name: 'pwsh', arguments: '{"command":"echo hi"}' },
+    result: guardDeniedResult,
+    config: {},
+    toolsets,
+  })
+  assert.equal(driftRes, undefined, 'guard 拦截的 post-execute 不应产出任何纠偏提醒')
+  assert.equal(st1.postEditVerifySteps, 2, 'guard 拦截不得累加 postEditVerifySteps')
+  assert.equal(st1.totalPostEditVerifySteps, 3, 'guard 拦截不得累加 totalPostEditVerifySteps')
+  assert.equal(st1.consecutiveCmdFailures, 1, 'guard 拦截不得累加 consecutiveCmdFailures')
+  assert.equal(st1.stepCounter, 5, 'guard 拦截不得累加 stepCounter')
+
+  // 2) resetTurnState 清理回合级节奏与验证预算，保留会话级计划与已读记忆
+  st1.planned = true
+  st1.plannedFiles.add('f:\\proj\\a.js')
+  st1.readFiles.add('f:\\proj\\b.js')
+  st1.codeWriteCounts.set('f:\\proj\\a.js', 3)
+  stateMod.resetTurnState(st1)
+  assert.equal(st1.hasMutatedCode, false)
+  assert.equal(st1.postEditVerifySteps, 0)
+  assert.equal(st1.totalPostEditVerifySteps, 0)
+  assert.equal(st1.consecutiveCmdFailures, 0)
+  assert.equal(st1.codeWriteCounts.size, 0)
+  assert.equal(st1.planned, true, 'resetTurnState 必须保留 planned')
+  assert.equal(st1.plannedFiles.has('f:\\proj\\a.js'), true, 'resetTurnState 必须保留 plannedFiles')
+  assert.equal(st1.readFiles.has('f:\\proj\\b.js'), true, 'resetTurnState 必须保留 readFiles')
+
+  // 3) 改过代码后修改非代码项目文件（如 config.yaml）刷新本轮 postEditVerifySteps
+  const st2 = stateMod.createState()
+  paceMod.detectDrift({
+    state: st2,
+    exec: { name: 'write', arguments: JSON.stringify({ file_path: path.join(here, 'tmp_proj_script.py') }) },
+    result: { isError: false, content: [{ type: 'text', text: 'ok' }] },
+    config: {},
+    toolsets,
+  })
+  assert.equal(st2.hasMutatedCode, true)
+  paceMod.detectDrift({
+    state: st2,
+    exec: { name: 'pwsh', arguments: '{"command":"echo v1"}' },
+    result: { isError: false, content: [{ type: 'text', text: '[exit code: 0]' }] },
+    config: {},
+    toolsets,
+  })
+  assert.equal(st2.postEditVerifySteps, 1)
+  paceMod.detectDrift({
+    state: st2,
+    exec: { name: 'edit', arguments: JSON.stringify({ file_path: 'F:\\tools\\vpn\\config.yaml' }) },
+    result: { isError: false, content: [{ type: 'text', text: 'ok' }] },
+    config: {},
+    toolsets,
+  })
+  assert.equal(st2.hasMutatedCode, true, '修改 config.yaml 后仍保留 hasMutatedCode')
+  assert.equal(st2.postEditVerifySteps, 0, '修改非临时配置文件后应重置本轮 postEditVerifySteps')
+
+  // 4) 端到端 adapter 测试：Turn 1 触发 Gate E 熔断后，agent/turn-stopping 重置使 Turn 2 pwsh 放行
+  const h = createHarness({
+    config: {
+      gates: { a: false, b: true, c: true, d: true, e: true },
+      maxPostEditVerifySteps: 2,
+      maxTotalPostEditVerifySteps: 2,
+    },
+  })
+  assert.equal(h.turnStopListeners.length, 1, 'adapter 必须注册 agent/turn-stopping 监听器')
+
+  const agent = { id: 'agent-turn-reset-test' }
+  const pyExec = { name: 'write', agent, arguments: JSON.stringify({ file_path: path.join(here, 'e2e_turn_reset.py') }) }
+  assert.equal(h.runGuard(pyExec), undefined)
+  await h.runPost(pyExec, { isError: false, content: [{ type: 'text', text: 'ok' }] })
+
+  for (let i = 0; i < 2; i++) {
+    const sh = { name: 'pwsh', agent, arguments: '{"command":"echo check"}' }
+    assert.equal(h.runGuard(sh), undefined)
+    await h.runPost(sh, { isError: false, content: [{ type: 'text', text: '[exit code: 0]' }] })
+  }
+
+  const blockedSh = { name: 'pwsh', agent, arguments: '{"command":"echo blocked"}' }
+  const denial = h.runGuard(blockedSh)
+  assert.ok(typeof denial === 'string' && denial.includes('验证循环熔断'), 'Turn 1 超限必须触发 Gate E 熔断')
+  assert.ok(denial.includes('submit_plan'), 'Gate E 触达阶段总预算时应提示可用 submit_plan 重置')
+
+  // 即使被拦截的 call 仍经过 post-execute，也不得污染状态
+  const blockedPost = await h.runPost(blockedSh, { isError: true, content: [{ type: 'text', text: `Error: ${denial}` }] })
+  assert.equal(blockedPost?.additionalContexts?.length ?? 0, 0, '被 guard 拦截的 call 不应再注入额外纠偏')
+
+  // 触发回合结束事件
+  for (const fn of h.turnStopListeners) fn({ agent })
+
+  const turn2Sh = { name: 'pwsh', agent, arguments: '{"command":"echo turn2"}' }
+  assert.equal(h.runGuard(turn2Sh), undefined, 'agent/turn-stopping 触发后 Turn 2 的 pwsh 必须重新放行')
 })
 
 while (activeAdapters.length > 0) {

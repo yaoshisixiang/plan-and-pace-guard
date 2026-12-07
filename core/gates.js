@@ -46,7 +46,7 @@ export function evaluateGate({ state, exec, config, toolsets, skipUnknownTool = 
         return [
           `[plan-and-pace-guard] 验证循环熔断：改码后本轮已连续执行 ${state.postEditVerifySteps}/${verifyLimit} 次验证命令，本阶段累计 ${state.totalPostEditVerifySteps}/${totalLimit} 次。`,
           hitTotal
-            ? `已达本阶段改码后验证总预算，请立即停止继续跑验证，直接基于现有实测结果收口汇报（若遇不可控平台限制如 Windows SIGTERM 请直接如实记录）。`
+            ? `已达本阶段改码后验证总预算，请立即停止继续跑验证，直接基于现有实测结果收口汇报（若遇不可控平台限制如 Windows SIGTERM 请直接如实记录）；若确需开启新一阶段排查或验证，请先调用 ${PLAN_TOOL} 说明新目标与验收命令以重置本阶段预算。`
             : `请立即停止重复验证，基于现有实测结果直接收口汇报（若遇不可控的平台/环境限制如 Windows SIGTERM 请直接如实记录）；仅当确有新代码缺陷需修复时，先修改项目代码后再跑单条合批验收。`,
         ].join('\n')
       }
