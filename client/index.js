@@ -1360,6 +1360,15 @@ const DOSSIER_CSS = `
 .ppg-spark[data-accent="archive"] { background: var(--ppg-accent-readout); }
 .ppg-spark[data-accent="warning"] { background: var(--ppg-accent-warning); }
 
+.ppg-cb-probe {
+  position: fixed;
+  left: 0;
+  bottom: 0;
+  width: 0;
+  height: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
 .ppg-capsule-vignette {
   position: fixed;
   z-index: 10002;
@@ -4156,6 +4165,15 @@ function createProfileCapsule(React, ReactDOM) {
 
     const wrapRef = useRef(null)
     const popRef = useRef(null)
+    // 宿主输入栏祖先若带 transform/filter/contain，position: fixed 的包含块会变成该祖先而非视口，
+    // 导致浮层整体偏移。用一个同样 fixed 在 left:0/bottom:0 的零尺寸探针实测包含块原点并补偿。
+    const cbProbeRef = useRef(null)
+    const readFixedOrigin = () => {
+      const winH = typeof window !== 'undefined' ? (window.innerHeight || 800) : 800
+      const pr = cbProbeRef.current?.getBoundingClientRect?.()
+      if (!pr || !Number.isFinite(pr.left) || !Number.isFinite(pr.bottom)) return { left: 0, bottom: winH }
+      return { left: pr.left, bottom: pr.bottom }
+    }
     const helpBtnRef = useRef(null)
     const helpSheetRef = useRef(null)
     const committedIdRef = useRef('standard')
@@ -4183,8 +4201,9 @@ function createProfileCapsule(React, ReactDOM) {
       const rect = el.getBoundingClientRect()
       const maxWidth = 316
       const margin = 8
-      const left = Math.max(margin, Math.min(rect.left, window.innerWidth - maxWidth - margin))
-      const bottom = Math.max(margin, window.innerHeight - rect.top + 8)
+      const origin = readFixedOrigin()
+      const left = Math.max(margin, Math.min(rect.left, window.innerWidth - maxWidth - margin)) - origin.left
+      const bottom = Math.max(margin, window.innerHeight - rect.top + 8) + (origin.bottom - window.innerHeight)
       setPopPos({ left, bottom })
     }, [])
 
@@ -4331,12 +4350,13 @@ function createProfileCapsule(React, ReactDOM) {
       const vigBottom = rect
         ? Math.max(12, winH - rect.top + 2)
         : 56
+      const vigOrigin = readFixedOrigin()
       setVignette((prev) => ({
         tick: (prev?.tick || 0) + 1,
         tierId: targetId,
         accent: stopMeta.accent,
-        x: vigX,
-        bottom: vigBottom,
+        x: vigX - vigOrigin.left,
+        bottom: vigBottom + (vigOrigin.bottom - winH),
       }))
       if (vignetteTimerRef.current) clearTimeout(vignetteTimerRef.current)
       vignetteTimerRef.current = setTimeout(() => {
@@ -4796,6 +4816,7 @@ function createProfileCapsule(React, ReactDOM) {
       onLostPointerCapture,
       onKeyDown,
     }, [
+      h('span', { key: 'cb-probe', ref: cbProbeRef, className: 'ppg-cb-probe', 'aria-hidden': 'true' }),
       h('svg', {
         key: 'bezel',
         className: 'ppg-capsule-bezel',

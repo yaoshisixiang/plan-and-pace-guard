@@ -2015,6 +2015,7 @@ await check('v1.3.8 审计收口回归：总闸enabled/顶层配置镜像/列表
   assert.ok(clientSrc2.includes('ppg-capsule-bezel') && clientSrc2.includes('CAPSULE_VIGNETTE_MS'), '胶囊必须具备 45° 倒角航天外壳与短暂生态小动画常量')
   assert.ok(clientSrc2.includes('ppg-vig-balloon-float') && clientSrc2.includes('ppg-vig-sat-hover') && clientSrc2.includes('ppg-vig-clamp-stage'), '三档必须具备热气球/轨道卫星/重装锁闸三种独立动画体')
   assert.ok(clientSrc2.includes('(!vignetteActive || helpPinned || dragRatio !== null)') && clientSrc2.includes('CAPSULE_VIGNETTE_LIFT_PX'), '档位小动画播放时必须让出胶囊正上方空间，不得叠进遥测说明框')
+  assert.ok(clientSrc2.includes('ppg-cb-probe') && clientSrc2.includes('x: vigX - vigOrigin.left'), 'fixed 浮层必须实测包含块原点并补偿，防止宿主 transform 祖先导致动画/说明框整体偏移')
   const capWrapCss2 = clientSrc2.match(/\.ppg-capsule-wrap\s*\{[^}]*\}/)?.[0] || ''
   assert.equal(/(?:overflow\s*:\s*hidden|clip-path\s*:)/.test(capWrapCss2), false, '.ppg-capsule-wrap 不得裁切自身焦点环')
 
