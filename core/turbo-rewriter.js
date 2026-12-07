@@ -25,6 +25,7 @@ const WORKLOAD_INTENT_RE =
 const MUTATING_TOOL_RE = /^(edit|edit_file|write|write_file|create_file|apply_patch|str_replace_editor)$/i
 const READ_SEARCH_TOOL_RE = /^(read|read_file|glob|grep|pwsh|bash|sh|find_files|list_dir|mcp__fast__)/i
 const REVIEW_PROMPT_RE = /(只读审查|证伪审查|read-only\s+review|review\s+only|juror|Blocker.*Major)/i
+const CODING_DELEGATION_PROMPT_RE = /(修复项目|实现.*特性|审查子代理|派生.*审查|修改前先)/i
 
 function extractTextContent(content) {
   if (typeof content === 'string') return content
@@ -89,13 +90,11 @@ export function isReadOnlyReviewContext(messages, tools) {
     const hasRead = toolNames.some((n) => READ_SEARCH_TOOL_RE.test(n))
     if (!hasMutating && hasRead) return true
   }
-  if (Array.isArray(messages)) {
-    for (const m of messages) {
-      if (m?.role === 'user' || m?.role === 'system') {
-        const txt = extractTextContent(m.content)
-        if (REVIEW_PROMPT_RE.test(txt)) return true
-      }
-    }
+  const firstUser = Array.isArray(messages) ? messages.find((m) => m?.role === 'user') : null
+  if (firstUser) {
+    const txt = extractTextContent(firstUser.content)
+    if (CODING_DELEGATION_PROMPT_RE.test(txt)) return false
+    if (REVIEW_PROMPT_RE.test(txt)) return true
   }
   return false
 }

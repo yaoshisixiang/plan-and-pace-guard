@@ -728,6 +728,26 @@ await check('v1.2.0 Turbo 核心与宿主集成：工作量门控、只读审查
   assert.equal(raw.tool_choice, undefined)
 
   assert.equal(isReadOnlyReviewContext([{ role: 'user', content: '只读审查' }], raw.tools), true)
+  assert.equal(
+    isReadOnlyReviewContext(
+      [
+        { role: 'system', content: '只读审查与 Blocker/Major 规范' },
+        { role: 'user', content: '任务目标：修复项目缺陷；可派生 2 个只读审查子代理。' },
+      ],
+      [
+        { type: 'function', function: { name: 'read_file' } },
+        { type: 'function', function: { name: 'edit' } },
+      ]
+    ),
+    false
+  )
+  assert.equal(
+    isReadOnlyReviewContext(
+      [{ role: 'user', content: '请对 runner.mjs 执行只读证伪审查，给出 Blocker/Major/Minor 结论。' }],
+      [{ type: 'function', function: { name: 'read_file' } }]
+    ),
+    true
+  )
   const revAnchor = rewritePayload('openai-completions', raw, { midSystemAnchor: true, reviewMode: true })
   assert.equal(revAnchor.body.messages.at(-1).content, DEFAULT_REVIEW_ANCHOR_TEXT)
 
