@@ -20,6 +20,23 @@ import {
 
 const SCRIPT_GATE_THRESHOLD = 3
 
+const GUARD_PLAYBOOK = [
+  '[防撞墙速查（本会话仅附带一次）]',
+  '- A/B 定盘与扩域：写代码前或扩到第 3 个计划外代码脚本前，先调用 submit_plan 报备范围。',
+  '- C 防连续盲改：同一代码文件连续改满上限前先跑通一次验收（exit 0），或调 submit_plan 复盘根因重置计数。',
+  '- D 禁写临时脚本：探针/临时测试一律改用单条内联命令（node -e / 单条 pwsh），不要往 Temp 写脚本文件。',
+  '- E 验证预算熔断：改码后把全部检查合进单条命令一次跑完；触顶后要么基于现有证据收口，要么调 submit_plan 开启新阶段重置预算，切勿原地重复撞墙。',
+].join('\n')
+
+function formatDenial(state, lines) {
+  const out = [...lines]
+  if (!state.playbookInjected) {
+    state.playbookInjected = true
+    out.push('', GUARD_PLAYBOOK)
+  }
+  return out.join('\n')
+}
+
 /**
  * @param {{state: object, exec: object, config: object, toolsets: object, skipUnknownTool?: boolean}} input
  * @returns {string | undefined}
@@ -43,12 +60,12 @@ export function evaluateGate({ state, exec, config, toolsets, skipUnknownTool = 
       const hitBatch = verifyLimit > 0 && state.postEditVerifySteps >= verifyLimit
       const hitTotal = totalLimit > 0 && state.totalPostEditVerifySteps >= totalLimit
       if (hitBatch || hitTotal) {
-        return [
+        return formatDenial(state, [
           `[plan-and-pace-guard] 验证循环熔断：改码后本轮已连续执行 ${state.postEditVerifySteps}/${verifyLimit} 次验证命令，本阶段累计 ${state.totalPostEditVerifySteps}/${totalLimit} 次。`,
           hitTotal
-            ? `已达本阶段改码后验证总预算，请立即停止继续跑验证，直接基于现有实测结果收口汇报（若遇不可控平台限制如 Windows SIGTERM 请直接如实记录）；若确需开启新一阶段排查或验证，请先调用 ${PLAN_TOOL} 说明新目标与验收命令以重置本阶段预算。`
-            : `请立即停止重复验证，基于现有实测结果直接收口汇报（若遇不可控的平台/环境限制如 Windows SIGTERM 请直接如实记录）；仅当确有新代码缺陷需修复时，先修改项目代码后再跑单条合批验收。`,
-        ].join('\n')
+            ? `已达本阶段改码后验证总预算。下一步合法动作（二选一）：(1) 若已有足够实测证据（或遇 Windows SIGTERM 等不可控平台限制），立即停止跑命令并如实收口汇报；(2) 若确需开启新一阶段排查或验证，先调用 ${PLAN_TOOL}({ goal: "新阶段目标", filesToModify: ["涉及文件"], verifyCmd: "下一条合批验证命令" }) 重置本阶段预算，再把剩余检查合并为单条命令执行。`
+            : `下一步合法动作（三选一）：(1) 已有充分实测结果时直接收口汇报（不可控平台限制如实记录）；(2) 发现真实代码缺陷时，先修改项目文件（非 Temp）再跑单条合批验收；(3) 确需不改码继续多步排查时，先调用 ${PLAN_TOOL}({ goal: "新阶段排查目标", filesToModify: ["涉及文件"], verifyCmd: "单条合批命令" }) 重置本阶段预算。`,
+        ])
       }
     }
     return undefined
@@ -65,20 +82,20 @@ export function evaluateGate({ state, exec, config, toolsets, skipUnknownTool = 
     const tempTarget = codeTargets.find(isTempScriptPath)
     if (tempTarget) {
       state.tempScriptBlockedCount += 1
-      return [
+      return formatDenial(state, [
         `[plan-and-pace-guard] 禁止先写临时测试/探针脚本再另起一轮执行（${basenameOf(tempTarget)}）。`,
-        `请改用单条内联命令（如 node -e 或单条 pwsh 合批脚本）一次性完成探测或端到端验收并直接输出摘要。`,
-      ].join('\n')
+        `下一步合法动作：不要用 write/edit 在 Temp 目录建脚本，直接用单条内联 Shell 命令完成探测或验收并打印摘要，例如：node -e "..." 或 pwsh -NoProfile -Command "& { ... }"（多步检查合并进同一条命令一次跑完）。`,
+      ])
     }
   }
 
   // 闸门 A：起手写代码前未定盘，最多拦一次
   if (gates.a !== false && !state.planned && !state.planGateFired) {
     state.planGateFired = true
-    return [
+    return formatDenial(state, [
       `[plan-and-pace-guard] 写代码前请先定盘：准备修改 ${basenameOf(codeTargets[0])} 前尚未调用 ${PLAN_TOOL}。`,
-      `请先调用 ${PLAN_TOOL}（列出 goal、filesToRead、filesToModify、verifyCmd），并一次性并发表态需要读的文件，然后再继续修改。`,
-    ].join('\n')
+      `下一步合法动作：立即调用 ${PLAN_TOOL}({ goal: "一句话目标", filesToRead: ["待核对文件"], filesToModify: ["${basenameOf(codeTargets[0])}"], verifyCmd: "单条合批验收命令" })，随后在同一轮并发完成剩余读取与修改。`,
+    ])
   }
 
   // 闸门 B：未规划（或 filesToModify 为空 / 目标不在计划内）且准备写入第 3 个不同代码脚本，最多拦一次
@@ -93,10 +110,10 @@ export function evaluateGate({ state, exec, config, toolsets, skipUnknownTool = 
     )
     if (outsideAnyPlan && nextFiles.size >= SCRIPT_GATE_THRESHOLD && !state.c5GateFired) {
       state.c5GateFired = true
-      return [
+      return formatDenial(state, [
         `[plan-and-pace-guard] 已涉及第 ${nextFiles.size} 个独立代码脚本（${basenameOf(codeTargets[0])}）且未纳入原计划。`,
-        `请停步确认是否偏离原始意图；若确需继续，请先调用 ${PLAN_TOOL} 更新范围。`,
-      ].join('\n')
+        `下一步合法动作：若确需改动该文件，先调用 ${PLAN_TOOL}({ goal: "更新范围说明", filesToModify: ["...完整拟改清单"], verifyCmd: "单条合批验收命令" }) 将其纳入计划后再写；若属于顺手扩散，请放弃该改动并收敛回原目标。`,
+      ])
     }
   }
 
@@ -106,10 +123,10 @@ export function evaluateGate({ state, exec, config, toolsets, skipUnknownTool = 
     for (const t of codeTargets) {
       const cur = state.codeWriteCounts.get(t) || 0
       if (cur >= limit) {
-        return [
+        return formatDenial(state, [
           `[plan-and-pace-guard] 连续盲改拦截：${basenameOf(t)} 在当前阶段已连续修改 ${cur} 次，中间未跑通验证命令或重新定盘。`,
-          `请先运行一次验证命令（exit 0）或调用 ${PLAN_TOOL} 说明根因与剩余改动，以重置本阶段计数后再继续修改。`,
-        ].join('\n')
+          `下一步合法动作（二选一）：(1) 先运行一条合批验证命令且 exit 0，系统会自动清零本文件写计数；(2) 若暂无法跑通，先只读核对根因后调用 ${PLAN_TOOL}({ goal: "根因与剩余改动", filesToModify: ["${basenameOf(t)}"], verifyCmd: "验收命令" }) 重置本阶段计数，再一次性改到位。`,
+        ])
       }
     }
   }

@@ -165,7 +165,7 @@ export function detectDrift({ state, exec, result, config, toolsets, envNoiseRe 
         if (hitBatch || hitTotal) {
           found = {
             summary: '已达到改码后验证步数上限',
-            body: `[节奏纠偏] 改码后本轮已执行 ${state.postEditVerifySteps}/${verifyLimit} 次验证命令（本阶段累计 ${state.totalPostEditVerifySteps}/${totalLimit} 次）。下一次验证命令将被硬拦截；请立即基于已有实测结果收口汇报${hitTotal ? '。' : '，或先真正修改项目代码修复新根因。'}`,
+            body: `[节奏纠偏] 改码后本轮已执行 ${state.postEditVerifySteps}/${verifyLimit} 次验证命令（本阶段累计 ${state.totalPostEditVerifySteps}/${totalLimit} 次）。下一次验证命令将被硬拦截；请立即基于已有实测结果收口汇报${hitTotal ? '，或先调用 submit_plan 开启新阶段重置预算。' : '，或先真正修改项目代码修复新根因。'}`,
           }
         } else if (nearBatch || nearTotal) {
           found = {

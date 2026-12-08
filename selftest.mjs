@@ -2288,6 +2288,105 @@ await check('v1.3.9: guard-blocked post-execute不累加计数、改非代码配
   assert.equal(h.runGuard(turn2Sh), undefined, 'agent/turn-stopping 触发后 Turn 2 的 pwsh 必须重新放行')
 })
 
+await check('v1.3.10: 五道闸门均附带下一步合法动作且首次撞墙注入一次总览速查', async () => {
+  const { createState, resetTurnState } = await import('./core/state.js')
+  const { evaluateGate, applyPlan } = await import('./core/gates.js')
+  const { buildToolsets } = await import('./core/classify.js')
+  const { renderGuidance } = await import('./core/guidance.js')
+
+  const toolsets = buildToolsets()
+  const config = { maxScriptWrites: 2, maxPostEditVerifySteps: 2, maxTotalPostEditVerifySteps: 3, gates: {} }
+  const playbookHeader = '[防撞墙速查（本会话仅附带一次）]'
+
+  // 1) 首次撞墙（Gate A）：包含下一步合法动作 + submit_plan 模板 + 完整速查
+  const s = createState()
+  const gateA = evaluateGate({
+    state: s,
+    exec: { name: 'edit', arguments: '{"file_path":"src/app.js"}' },
+    config,
+    toolsets,
+  })
+  assert.ok(typeof gateA === 'string' && gateA.includes('写代码前请先定盘'))
+  assert.ok(gateA.includes('下一步合法动作') && gateA.includes('submit_plan({'))
+  assert.ok(gateA.includes(playbookHeader) && gateA.includes('A/B 定盘与扩域') && gateA.includes('E 验证预算熔断'))
+  assert.equal(s.playbookInjected, true)
+
+  // 2) 后续同会话撞 Gate D：有下一步合法动作（node -e / pwsh），不再重复注入总览速查
+  const tempProbe = path.join(os.tmpdir(), 'probe.mjs')
+  const gateD = evaluateGate({
+    state: s,
+    exec: { name: 'write', arguments: JSON.stringify({ file_path: tempProbe }) },
+    config,
+    toolsets,
+  })
+  assert.ok(typeof gateD === 'string' && gateD.includes('禁止先写临时测试/探针脚本'))
+  assert.ok(gateD.includes('下一步合法动作') && gateD.includes('node -e') && gateD.includes('pwsh'))
+  assert.equal(gateD.includes(playbookHeader), false, '同会话第二次撞墙不应重复注入速查表')
+
+  // 3) 触发 Gate B：第 3 个计划外代码脚本
+  applyPlan(s, { filesToModify: ['src/app.js'] })
+  s.codeFilesTouched.add('/abs/src/a.js')
+  s.codeFilesTouched.add('/abs/src/b.js')
+  const gateB = evaluateGate({
+    state: s,
+    exec: { name: 'edit', arguments: '{"file_path":"src/c.js"}' },
+    config,
+    toolsets,
+  })
+  assert.ok(typeof gateB === 'string' && gateB.includes('已涉及第 3 个独立代码脚本'))
+  assert.ok(gateB.includes('下一步合法动作') && gateB.includes('submit_plan({'))
+  assert.equal(gateB.includes(playbookHeader), false)
+
+  // 4) 触发 Gate C：同文件连续修改达上限
+  const normApp = Array.from(s.plannedFiles)[0]
+  s.codeWriteCounts.set(normApp, 2)
+  const gateC = evaluateGate({
+    state: s,
+    exec: { name: 'edit', arguments: '{"file_path":"src/app.js"}' },
+    config,
+    toolsets,
+  })
+  assert.ok(typeof gateC === 'string' && gateC.includes('连续盲改拦截'))
+  assert.ok(gateC.includes('下一步合法动作') && gateC.includes('submit_plan({'))
+  assert.equal(gateC.includes(playbookHeader), false)
+
+  // 5) 触发 Gate E（单轮超限 & 阶段总预算超限）
+  s.hasMutatedCode = true
+  s.postEditVerifySteps = 2
+  s.totalPostEditVerifySteps = 2
+  const gateEBatch = evaluateGate({
+    state: s,
+    exec: { name: 'pwsh', arguments: '{"command":"npm test"}' },
+    config,
+    toolsets,
+  })
+  assert.ok(typeof gateEBatch === 'string' && gateEBatch.includes('验证循环熔断'))
+  assert.ok(gateEBatch.includes('下一步合法动作（三选一）') && gateEBatch.includes('submit_plan({'))
+  assert.equal(gateEBatch.includes(playbookHeader), false)
+
+  s.postEditVerifySteps = 0
+  s.totalPostEditVerifySteps = 3
+  const gateETotal = evaluateGate({
+    state: s,
+    exec: { name: 'pwsh', arguments: '{"command":"npm test"}' },
+    config,
+    toolsets,
+  })
+  assert.ok(typeof gateETotal === 'string' && gateETotal.includes('验证循环熔断'))
+  assert.ok(gateETotal.includes('下一步合法动作（二选一）') && gateETotal.includes('submit_plan({'))
+  assert.equal(gateETotal.includes(playbookHeader), false)
+
+  // 6) resetTurnState 必须保留 playbookInjected，防止新回合重复注入
+  resetTurnState(s)
+  assert.equal(s.playbookInjected, true)
+
+  // 7) 三档静态引导均包含撞墙遵循下一步合法动作提示
+  for (const mode of ['fast', 'standard', 'rigorous']) {
+    const g = renderGuidance({ guidanceMode: mode })
+    assert.ok(g.includes('下一步合法动作'), `${mode} 引导应提示遵循拦截中的下一步合法动作`)
+  }
+})
+
 while (activeAdapters.length > 0) {
   try { activeAdapters.pop().dispose() } catch { /* noop */ }
 }

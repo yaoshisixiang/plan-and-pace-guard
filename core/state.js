@@ -24,6 +24,7 @@ export function createState() {
     tempScriptBlockedCount: 0,
     readFiles: new Set(),
     preEditShellSteps: 0,
+    playbookInjected: false,
   }
 }
 
@@ -77,5 +78,5 @@ export const STATE_KEYS = [
   'codeWriteCounts', 'codeWriteWarnedFiles', 'stepCounter', 'lastReadFile',
   'consecutiveMicroReads', 'wrfPhase', 'consecutiveCmdFailures', 'cooldownUntilStep',
   'hasMutatedCode', 'postEditVerifySteps', 'totalPostEditVerifySteps', 'tempScriptBlockedCount',
-  'readFiles', 'preEditShellSteps',
+  'readFiles', 'preEditShellSteps', 'playbookInjected',
 ]
